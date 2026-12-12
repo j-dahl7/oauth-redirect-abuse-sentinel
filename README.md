@@ -362,6 +362,14 @@ application conditions before enabling user consent. See
 [configure user consent](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/configure-user-consent).
 
 This updates the tenant's authorization policy, not a lab-scoped resource.
+Combined deployments check tenant confirmation, exclusions, subscription,
+manifest, and policy evidence before writing Sentinel resources. A declined
+Sentinel action reports partial completion and stops before hardening. A
+post-create read failure or ownership mismatch preserves any returned ID
+for manual reconciliation and never triggers automatic deletion. Interrupted
+creates and unknown manifest states require manual review. The script reports
+legacy policy name candidates only. Verify enforcement, scope and exclusions.
+
 Before its first Graph mutation, the script writes an owner-only manifest with
 the tenant ID, complete original and intended `permissionGrantPoliciesAssigned`
 collections, intended content hashes, and reviewed exclusions. Graph assigns CA
@@ -429,6 +437,7 @@ Delegated grants are indexed once by client ID instead of rescanned per subject.
 [service-principal list](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-list?view=graph-rest-1.0),
 and [outbound app-role assignment list](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-list-approleassignments?view=graph-rest-1.0).
 
+A successful audit with zero findings replaces the prior CSV with a fresh header-only report.
 Output is a CSV sorted by risk score, written through a private staging file
 and atomically replaced only after success. Windows grants only the current
 owner; Unix uses mode 0600. An existing report with broader permissions is
@@ -562,10 +571,17 @@ until you deploy with `-EnableRules` or enable them on the **Active rules** tab
 ingested more than an hour before an enabled rule runs is not alerted, so enable
 the rules before you generate test events.
 
-Enabled analytics rules need matching data in `SigninLogs` and `AuditLogs`. If you don't have OAuth consent events or risky sign-ins in your tenant, the rules will be silent. Test by:
+Use the synthetic AppAddress cases in `tests/fixtures/appaddress-modifications.json`
+for Rule 2. Run `python -m unittest discover -s tests -p test_script_contract.py -k redirect_normalization`
+offline. No app registration or third-party callback is needed. If live testing is
+essential, use an isolated test tenant and only a callback you control. Remove
+the test URI and app immediately after validation and verify removal.
 
-1. Registering a test app with a redirect URI containing `webhook.site` (triggers Rule 2)
-2. Checking that `AuditLogs` contains "Add application" events
+Rule 2 checks app changes. Rule 3 checks sign-in errors. Both can match without
+a consent event or risky sign-in. Review trusted IPv4 and IPv6 ranges for your
+network. Rules 1 and 4 identify the target by directory, audited target type
+and object ID. This object ID differs from a sign-in's client application ID.
+Review missing or unsupported keys separately in the last hunting query.
 
 ### Workbook Shows No Data
 
@@ -573,6 +589,11 @@ Ensure the workspace has `AuditLogs` and `SigninLogs` data connectors enabled. C
 
 ```kql
 AuditLogs | take 1
+```
+
+Run the sign-in check independently.
+
+```kql
 SigninLogs | take 1
 ```
 

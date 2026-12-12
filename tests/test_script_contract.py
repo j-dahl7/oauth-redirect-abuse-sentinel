@@ -164,6 +164,9 @@ class OAuthScriptContractTests(unittest.TestCase):
             self.assertIn("tostring(InitiatedBy.user.id)", source)
             self.assertIn("where isnotempty(ConsentUserId)", source)
             self.assertIn("ConsentEventCount = count()", source)
+            self.assertIn("where isnotempty(TargetObjectId) and isnotempty(DirectoryId)",source)
+            self.assertIn("by DirectoryId, TargetType, TargetObjectId, bin(TimeGenerated, TimeWindow)",source)
+            self.assertIn("AppDisplayNames = make_set(AppDisplayName, 10)",source)
             self.assertIn("DistinctConsentUsers = dcount(ConsentUserId)", source)
             self.assertIn(
                 "where DistinctConsentUsers >= ConsentUserThreshold", source
@@ -176,7 +179,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             )
         )
         for case in cases:
-            retained = [event for event in case["events"] if event.get("userId")]
+            retained = [event for event in case["events"] if event.get("userId") and event.get("targetId")]
             distinct = {event["userId"].lower() for event in retained}
             with self.subTest(case=case["name"]):
                 self.assertEqual(len(retained), case["expectedEventCount"])

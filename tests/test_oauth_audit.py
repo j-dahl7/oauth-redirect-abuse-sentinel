@@ -116,6 +116,10 @@ function global:az {
     }
     return ($response | ConvertTo-Json -Depth 20 -Compress)
 }
+if (Test-Path -LiteralPath ($env:AUDIT_OUTPUT + '.prior')) {
+    . (Join-Path (Split-Path $env:AUDIT_SCRIPT) '../scripts/Private-Report.ps1')
+    Write-OwnerOnlyReport -Content ([IO.File]::ReadAllText($env:AUDIT_OUTPUT + '.prior')) -Path $env:AUDIT_OUTPUT
+}
 try {
     & $env:AUDIT_SCRIPT -TenantId $env:AUDIT_TENANT -OutputPath $env:AUDIT_OUTPUT
 } finally {
@@ -133,7 +137,7 @@ class OAuthAuditTests(unittest.TestCase):
             (folder / "harness.ps1").write_text(HARNESS, encoding="utf-8")
             output = folder / "report.csv"
             if previous:
-                output.write_bytes(previous.encode("utf-8"))
+                (folder / "report.csv.prior").write_bytes(previous.encode("utf-8"))
             env = {**os.environ, "AUDIT_FIXTURE": str(folder / "fixture.json"),
                    "AUDIT_SCRIPT": os.environ.get("OAUTH_AUDIT_SOURCE", str(ROOT / "hardening/Audit-OAuthApps.ps1")),
                    "AUDIT_OUTPUT": str(output), "AUDIT_REQUESTS": str(folder / "requests.json"),
@@ -144,6 +148,16 @@ class OAuthAuditTests(unittest.TestCase):
             rows = list(csv.DictReader(raw.splitlines())) if raw and raw != previous else []
             requests = json.loads((folder / "requests.json").read_text(encoding="utf-8-sig"))
             return result, rows, requests, raw
+
+    def test_successful_empty_audit_replaces_stale_rows(self):
+        first, findings, _, previous = self.run_audit(fixture())
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(findings)
+        empty = {"routes": {key: collection([]) for key in ("applications", "servicePrincipals", "oauth2PermissionGrants")}}
+        result, rows, _, raw = self.run_audit(empty, previous=previous)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(rows, [])
+        self.assertEqual(raw.splitlines(), [previous.splitlines()[0]])
 
     def test_paged_external_delegated_and_managed_identity_app_roles_are_reported(self):
         result, rows, requests, _ = self.run_audit(fixture())

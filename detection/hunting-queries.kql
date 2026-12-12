@@ -143,19 +143,20 @@ let OAuthErrors = SigninLogs
     | where TimeGenerated > ago(7d)
     | where ResultType in ("65001", "65004", "70011", "700016", "70000", "7000218")
     | extend CorrelationUserId = tolower(UserId)
-    | where isnotempty(CorrelationUserId)
-    | project ErrorTime = TimeGenerated, CorrelationUserId, UserPrincipalName, ErrorIP = IPAddress, AppId, ResultType;
+    | where isnotempty(CorrelationUserId) and isnotempty(AppId) and isnotempty(IPAddress) and isnotempty(AADTenantId)
+    | project ErrorTime = TimeGenerated, AADTenantId, CorrelationUserId, UserPrincipalName, ErrorIP = IPAddress, AppId, ResultType;
 let SuccessfulSignIns = SigninLogs
     | where TimeGenerated > ago(7d)
     | where ResultType == "0"
     | extend CorrelationUserId = tolower(UserId)
-    | where isnotempty(CorrelationUserId)
-    | project SuccessTime = TimeGenerated, CorrelationUserId, UserPrincipalName, SuccessIP = IPAddress, AppId, TokenIssuerType;
+    | where isnotempty(CorrelationUserId) and isnotempty(AppId) and isnotempty(IPAddress) and isnotempty(AADTenantId)
+    | project SuccessTime = TimeGenerated, AADTenantId, CorrelationUserId, UserPrincipalName, SuccessIP = IPAddress, AppId, TokenIssuerType;
 OAuthErrors
-| join kind=inner (SuccessfulSignIns) on CorrelationUserId, AppId
-| where SuccessTime between (ErrorTime .. (ErrorTime + 30m))
+| join kind=inner (SuccessfulSignIns) on AADTenantId, CorrelationUserId, AppId
+| where SuccessTime > ErrorTime and SuccessTime <= ErrorTime + 30m
 | where ErrorIP != SuccessIP
 | project
+    AADTenantId, CorrelationUserId,
     ErrorTime,
     SuccessTime,
     UserPrincipalName,
@@ -163,3 +164,12 @@ OAuthErrors
     ErrorIP,
     SuccessIP,
     TimeDelta = SuccessTime - ErrorTime
+
+// Separate data-quality review for excluded consent targets and missing keys.
+// Run separately from Hunt 5. Never group unknown IDs as one principal.
+AuditLogs
+| where TimeGenerated > ago(1d) and OperationName == "Consent to application"
+| extend TargetObjectId = tostring(TargetResources[0].id), TargetType = tostring(TargetResources[0].type)
+| where isempty(AADTenantId) or isempty(TargetObjectId) or isempty(tostring(InitiatedBy.user.id))
+    or TargetType !in~ ("application", "serviceprincipal")
+| project TimeGenerated, AADTenantId, Id, TargetType, TargetObjectId
