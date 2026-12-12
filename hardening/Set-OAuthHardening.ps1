@@ -390,7 +390,22 @@ function Read-OwnershipManifest {
     }
 
     Assert-OwnerOnlyManifest $fullPath
-    $manifest = Get-Content -LiteralPath $fullPath -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath $fullPath -Raw | ConvertFrom-Json -NoEnumerate
+    if ($manifest -isnot [pscustomobject] -or $manifest.state -isnot [string] -or $manifest.tenantId -isnot [string]) {
+        throw 'Malformed ownership manifest.'
+    }
+    Assert-ConsentPolicyIdentity $manifest.authorizationPolicy
+    Assert-ConsentArray $manifest.authorizationPolicy.originalPermissionGrantPoliciesAssigned
+    Assert-ConsentArray $manifest.authorizationPolicy.intendedPermissionGrantPoliciesAssigned
+    $intended = $manifest.authorizationPolicy.intendedPermissionGrantPoliciesAssigned
+    $consentHash = Get-Sha256Hex (ConvertTo-Json -InputObject $intended -Compress)
+    if ($manifest.authorizationPolicy.intendedHash -cne $consentHash) {
+        throw 'Manifest consent hash does not match its intended policy collection.'
+    }
+    if ($manifest.conditionalAccess -isnot [pscustomobject] -or $manifest.conditionalAccess.displayName -cne $CaDisplayName -or
+        $manifest.conditionalAccess.intendedHash -isnot [string] -or $manifest.conditionalAccess.intendedHash -notmatch '^[a-f0-9]{64}$') {
+        throw 'Malformed Conditional Access ownership evidence.'
+    }
     if ($manifest.schemaVersion -ne $ManifestSchemaVersion -or $manifest.owner -cne $ManifestOwner) {
         throw "Manifest '$fullPath' is not owned by this lab or uses an unsupported schema."
     }
@@ -450,9 +465,32 @@ function Get-ExactConditionalAccessPolicy {
         2>$null | ConvertFrom-Json
 }
 
+function Assert-ConsentArray {
+    param([AllowNull()][object]$Values)
+    if ($Values -isnot [array]) { throw 'Missing or malformed permission grant policy array.' }
+    foreach ($entry in $Values) {
+        if ($entry -isnot [string] -or [string]::IsNullOrWhiteSpace($entry) -or $entry.Trim() -cne $entry) {
+            throw 'Invalid permission grant policy identifier.'
+        }
+    }
+}
+
+function Assert-ConsentPolicyIdentity {
+    param([object]$Policy)
+    if ($Policy -isnot [pscustomobject] -or $Policy.id -isnot [string] -or $Policy.id -cne 'authorizationPolicy') {
+        throw 'Missing or unexpected authorization policy ID.'
+    }
+}
+
 function Get-AuthorizationPolicy {
-    return Invoke-AzChecked rest --method GET --url $AuthorizationPolicyUrl `
-        2>$null | ConvertFrom-Json
+    $policy = Invoke-AzChecked rest --method GET --url $AuthorizationPolicyUrl `
+        2>$null | ConvertFrom-Json -NoEnumerate
+    Assert-ConsentPolicyIdentity $policy
+    if ($policy.defaultUserRolePermissions -isnot [pscustomobject]) {
+        throw 'Missing or malformed default user role permissions.'
+    }
+    Assert-ConsentArray $policy.defaultUserRolePermissions.permissionGrantPoliciesAssigned
+    return $policy
 }
 
 function Get-AllConditionalAccessPolicies {
@@ -548,7 +586,7 @@ function Assert-ReviewedExclusions {
             -not [guid]::TryParse($_, [ref]$candidate) -or $candidate -eq [guid]::Empty
         }
     )
-    if ($normalized.Count -eq 0 -or $invalid.Count -gt 0) {
+    if ($normalized.Count -eq 0 -or $invalid.Count -gt 0 -or @($UserIds | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count -gt 0) {
         if ($Preview) {
             Write-Host '  [WHATIF] Actual apply would require at least one reviewed, non-zero emergency-access object GUID.' -ForegroundColor DarkYellow
             return @()
@@ -771,6 +809,22 @@ if ($manifest -and [string]$manifest.tenantId -cne $actualTenantId) {
 if ($manifest -and $manifest.state -eq 'ca-create-uncertain') {
     throw 'A prior CA create request has an uncertain outcome. Inspect Conditional Access by immutable ID/audit history; neither apply nor rollback can continue until ownership is resolved.'
 }
+if ($manifest) {
+    $validStates = @('prepared', 'applied')
+    if ($Rollback) {
+        $validStates += @('rollback-consent-restored', 'rollback-consent-restored-ca-delete-failed', 'rolled-back')
+    }
+    if ($manifest.state -cnotin $validStates) {
+        throw 'Interrupted or unknown manifest state. Reconcile ownership and policy history manually before any changes.'
+    }
+    $caId = [guid]::Empty
+    if ($manifest.state -ceq 'prepared') {
+        if ($null -ne $manifest.conditionalAccess.id) { throw 'Prepared manifest contains an unexpected CA ID.' }
+    } elseif ($manifest.state -cne 'rolled-back' -and (
+        $manifest.conditionalAccess.id -isnot [string] -or
+        -not [guid]::TryParseExact($manifest.conditionalAccess.id, 'D', [ref]$caId) -or $caId -eq [guid]::Empty
+    )) { throw 'Manifest is missing a valid owned Conditional Access policy ID.' }
+}
 if ($Rollback -and $manifest -and $manifest.state -eq 'rolled-back') {
     Write-Host "  Manifest '$resolvedManifestPath' already records a completed rollback; no cloud changes are needed." -ForegroundColor Green
     return
@@ -900,6 +954,9 @@ if (-not $ownedPolicy) {
     if (-not $PSCmdlet.ShouldProcess('Conditional Access', "Create new policy: $CaDisplayName")) {
         throw 'CA-policy creation was declined; no tenant policy was changed.'
     }
+    # A process interruption during POST must never authorize another creation.
+    $manifest.state = 'ca-create-uncertain'
+    Write-OwnerOnlyManifest -Manifest $manifest -Path $resolvedManifestPath
     $createdPolicyId = $null
     try {
         $created = Invoke-GraphJsonRequest `
@@ -922,22 +979,15 @@ if (-not $ownedPolicy) {
             -ExpectedId $ownedPolicyId `
             -ExpectedHash ([string]$manifest.conditionalAccess.intendedHash)
     } catch {
-        $manifest.state = if ($createdPolicyId) { 'ca-created-manifest-failed' }
+        $manifest.state = if ($createdPolicyId) { 'ca-create-uncertain' }
             elseif ($_.Exception.Data['DefinitiveRejection'] -eq $true) { 'prepared' }
             else { 'ca-create-uncertain' }
         $manifest.lastError = $_.Exception.Message
         if ($createdPolicyId) {
-            try {
-                $null = Invoke-GraphJsonRequest `
-                    -Method DELETE `
-                    -Url "$ConditionalAccessPoliciesUrl/$createdPolicyId"
-                $manifest.removedPolicyIds = @($manifest.removedPolicyIds) + $createdPolicyId
-                $manifest.conditionalAccess.id = $null
-                $manifest.state = 'prepared'
-            } catch {
-                # Preserve the known exact ID. A rerun can only act on that ID.
-                $manifest.conditionalAccess.id = $createdPolicyId
-            }
+            # An uncertain read, a content change or a persistence failure is
+            # never permission to delete. Preserve the ID even if saving fails.
+            $manifest.conditionalAccess.id = $createdPolicyId
+            Write-Warning "CA creation requires manual reconciliation for ID $createdPolicyId. No automatic deletion attempted."
         }
         try {
             Write-OwnerOnlyManifest -Manifest $manifest -Path $resolvedManifestPath
@@ -1050,11 +1100,10 @@ if ($EnableConsentWorkflow) {
 $legacyPolicies = @($allPolicies | Where-Object {
     $_.displayName -match 'Block.*Legacy' -or $_.displayName -match 'Block.*Basic'
 })
-$enforcedLegacyPolicy = $legacyPolicies | Where-Object { $_.state -eq 'enabled' } | Select-Object -First 1
-if ($enforcedLegacyPolicy) {
-    Write-Host "  Legacy authentication block enabled: $($enforcedLegacyPolicy.displayName)" -ForegroundColor Green
-} elseif ($legacyPolicies.Count -gt 0) {
-    Write-Warning 'A legacy-authentication CA policy exists but is not enforcing.'
+if ($legacyPolicies.Count) {
+    foreach ($candidate in $legacyPolicies) {
+        Write-Warning "Legacy authentication candidate by name only - $($candidate.displayName) ($($candidate.state)). Review client types, grant controls, assignments and exclusions."
+    }
 } else {
-    Write-Warning 'No enforced legacy-authentication block was detected.'
+    Write-Warning 'No candidate matched the legacy policy name pattern. Enforcement has not been assessed.'
 }

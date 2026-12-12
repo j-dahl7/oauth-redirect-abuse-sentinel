@@ -32,6 +32,36 @@ class ReviewRuntimeTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=45)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+    def test_combined_tenant_mismatch_and_invalid_exclusions_prevent_all_writes(self):
+        self.run_ps(r"""
+$global:writes=0
+function global:az {
+    if (($args -join ' ') -eq 'account show --output json') { return '{"tenantId":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}' }
+    $global:writes++; throw 'Unexpected request'
+}
+foreach ($tenant in @('','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb')) {
+    $rejected=$false
+    try { & (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -ResourceGroup lab-rg -WorkspaceName lab-law -ApplyHardening -ConfirmTenantId $tenant -ExcludedUserIds @('bad') }
+    catch { $rejected=$_.Exception.Message -match 'Tenant confirmation failed|Invalid emergency-access exclusion' }
+    if (-not $rejected -or $global:writes) { throw 'Unsafe combined preflight' }
+}
+""")
+
+    def test_authorization_policy_shape(self):
+        self.run_ps(LOAD+r"""
+function Invoke-AzChecked { return $script:body }
+foreach ($script:body in @(
+    '{}', '{"id":"wrong","defaultUserRolePermissions":{"permissionGrantPoliciesAssigned":[]}}',
+    '{"id":"authorizationPolicy","defaultUserRolePermissions":{}}',
+    '{"id":"authorizationPolicy","defaultUserRolePermissions":{"permissionGrantPoliciesAssigned":[""]}}',
+    '{"id":"authorizationPolicy","defaultUserRolePermissions":{"permissionGrantPoliciesAssigned":"one"}}'
+)) {
+    $rejected=$false
+    try { $null=Get-AuthorizationPolicy } catch { $rejected=$true }
+    if (-not $rejected) { throw 'Accepted incomplete policy' }
+}
+""")
+
     def test_disabled_and_owned_resource_consent_are_preserved_custom_is_not_widened(self):
         self.run_ps(LOAD+r'''
 if (@(Get-IntendedConsentCollection -Current @()).Count -ne 0) { throw 'Disabled consent was enabled' }
@@ -135,6 +165,43 @@ try { New-OwnerOnlyFileStream -Path $path } catch { $failed=$true }
 if (-not $failed -or [IO.File]::ReadAllText($path) -ne 'A') { throw 'CreateNew overwrote an existing file' }
 ''')
 
+    def test_post_create_drift_and_read_failure_prevent_deletion(self):
+        self.run_ps(r'''
+$ErrorActionPreference='Stop'
+$global:policy=$null; $global:patchCount=0; $global:postCount=0; $global:deleteCount=0
+function global:az {
+    $global:LASTEXITCODE=0
+    $request=$args -join ' '
+    if ($request -match '^account show') { return '{"tenantId":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}' }
+    if ($request -match '--method GET' -and $request -match 'authorizationPolicy') {
+        return '{"id":"authorizationPolicy","defaultUserRolePermissions":{"permissionGrantPoliciesAssigned":[]}}'
+    }
+    if ($request -match '--method GET' -and $request -match 'policies/cccccccc') { if ($global:fault -eq 'failed') { throw 'Read failed' }; $global:policy.state='enabled'; return ($global:policy | ConvertTo-Json -Depth 30) }
+    if ($request -match '--method GET') { return (@{value=@(if($global:policy){$global:policy})} | ConvertTo-Json -Depth 30) }
+    if ($request -match '--method POST') {
+        $global:postCount++
+        $path=$args[([array]::IndexOf($args,'--body')+1)].Substring(1)
+        $global:policy=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $global:policy | Add-Member id 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+        return ($global:policy | ConvertTo-Json -Depth 30)
+    }
+    if ($request -match '--method DELETE') { $global:deleteCount++; $global:policy=$null; return }
+    if ($request -match '--method PATCH') { $global:patchCount++; throw 'Disabled consent was changed' }
+    throw 'Unexpected fixture call'
+}
+$script=Join-Path $env:LAB_ROOT 'hardening/Set-OAuthHardening.ps1'
+$path=Join-Path $env:REVIEW_TEMP 'manifest.json'
+foreach ($global:fault in @('failed','drift')) {
+    $global:policy=$null
+    $path=Join-Path $env:REVIEW_TEMP "$global:fault.json"
+    $failed=$false
+    try { & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') }
+    catch { $failed=$true }
+    $record=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if (-not $failed -or $global:deleteCount -or $global:patchCount -or $record.state -ne 'ca-create-uncertain' -or $record.conditionalAccess.id -ne 'cccccccc-cccc-cccc-cccc-cccccccccccc') { throw 'Failed to preserve uncertain creation' }
+}
+''')
+
     def test_disabled_consent_survives_full_apply_rerun_and_rollback(self):
         self.run_ps(r'''
 $ErrorActionPreference='Stop'
@@ -164,6 +231,18 @@ $path=Join-Path $env:REVIEW_TEMP 'manifest.json'
 1..2 | ForEach-Object { & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') }
 $manifest=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
 if ($manifest.authorizationPolicy.intendedPermissionGrantPoliciesAssigned.Count -ne 0 -or $global:postCount -ne 1 -or $global:patchCount -ne 0) { throw 'Disabled consent or idempotent apply failed' }
+$validManifest=[IO.File]::ReadAllText($path)
+foreach ($case in @('malformed','interrupted','unknown')) {
+    $record=$validManifest | ConvertFrom-Json
+    if ($case -eq 'malformed') { $record.authorizationPolicy.originalPermissionGrantPoliciesAssigned=$null }
+    elseif ($case -eq 'interrupted') { $record.state='ca-created' }
+    else { $record.state='unexpected' }
+    [IO.File]::WriteAllText($path,($record | ConvertTo-Json -Depth 20))
+    $failed=$false
+    try { & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -Rollback } catch { $failed=$true }
+    if (-not $failed -or $global:deleteCount -or $global:patchCount) { throw 'Unsafe rollback' }
+}
+[IO.File]::WriteAllText($path,$validManifest)
 & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -Rollback
 if ($global:deleteCount -ne 1 -or $global:patchCount -ne 0) { throw 'Disabled consent rollback changed state' }
 ''')
@@ -214,6 +293,16 @@ class QueryReviewTests(unittest.TestCase):
             self.assertRegex(host, pattern)
         for host in ('ngrok.app.example.com','evilngrok.app','a.loca.lt.example.com'):
             self.assertIsNone(re.fullmatch(pattern, host))
+
+    def test_unknown_keys_and_equal_times_never_pair(self):
+        source=(ROOT/'detection/hunting-queries.kql').read_text()
+        q=source.split('let OAuthErrors =', 1)[1]
+        self.assertEqual(q.count("isnotempty(AppId) and isnotempty(IPAddress) and isnotempty(AADTenantId)"), 2)
+        self.assertIn("SuccessTime > ErrorTime and SuccessTime <= ErrorTime + 30m",q)
+        self.assertIn("on AADTenantId, CorrelationUserId, AppId",q)
+        for app,ip,minutes,expected in (("","192.0.2.1",10,False),("id","",10,False),
+                                        ("id","192.0.2.1",0,False),("id","192.0.2.1",30,True)):
+            self.assertEqual(bool(app and ip and 0 < minutes <= 30),expected)
 
     def test_grants_use_explicit_client_id_and_never_display_name_join(self):
         source=(ROOT/'detection/hunting-queries.kql').read_text()

@@ -365,14 +365,16 @@ foreach ($subject in $subjects) {
 Write-Host "[6/6] Generating report..." -ForegroundColor Yellow
 Write-Host ""
 
+$outputDirectory = Split-Path -Parent $OutputPath
+if ($outputDirectory -and -not (Test-Path -LiteralPath $outputDirectory)) {
+    New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
+}
 if ($findings.Count -eq 0) {
-    Write-Host "No findings matched the documented audit checks. This is not a complete effective-access or safety assessment." -ForegroundColor Green
+    $header = '"AppName","AppId","ObjectId","ObjectType","ServicePrincipalId","ServicePrincipalType","LocalRegistrationPresent","AppOwnerOrganizationId","CreatedDate","SignInAudience","RedirectUriCount","SuspiciousUris","HighPrivilegePerms","DelegatedPermissions","ApplicationPermissions","RiskFlags","RiskScore"'
+    Write-OwnerOnlyReport -Content ($header + [Environment]::NewLine) -Path $OutputPath
+    Write-Host "No findings matched the documented audit checks. A new header-only CSV was written to $OutputPath. This is not a complete effective-access or safety assessment." -ForegroundColor Green
 } else {
     $findings = $findings | Sort-Object -Property RiskScore -Descending
-    $outputDirectory = Split-Path -Parent $OutputPath
-    if ($outputDirectory -and -not (Test-Path -LiteralPath $outputDirectory)) {
-        New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
-    }
     # Quoting CSV does not stop spreadsheet formula interpretation. Neutralize
     # untrusted text only in the export; retain original values for analysis.
     $csvFindings = foreach ($finding in $findings) {
