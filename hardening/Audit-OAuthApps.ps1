@@ -35,10 +35,59 @@ param(
     [string]$OutputPath = './oauth-audit-report.csv'
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 . (Join-Path $PSScriptRoot '../scripts/Invoke-AzChecked.ps1')
 . (Join-Path $PSScriptRoot '../scripts/Private-Report.ps1')
+
+# Strict mode keeps required fields mandatory. Optional Graph fields can be
+# omitted, including the final page's continuation and an app's platform data.
+function Get-AuditField {
+    param($Row, [string]$Name)
+    if ($null -eq $Row) { return $null }
+    $property = $Row.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return ,$property.Value
+}
+
+$script:RemainingDelaySeconds = 120
+function Get-ThrottleDelay {
+    param($RetryAfter, [int]$Attempt)
+    if ($Attempt -ge 3) { throw 'Graph retry limit reached. Retry the complete audit later.' }
+    if ($null -eq $RetryAfter) { return [int][Math]::Pow(2, $Attempt + 1) }
+    # Graph specifies seconds. Never retry earlier than the service requested.
+    $seconds = 0
+    if ($RetryAfter -is [array] -or [string]$RetryAfter -notmatch '^[0-9]+$' -or
+        -not [int]::TryParse([string]$RetryAfter, [ref]$seconds) -or $seconds -gt 30) {
+        throw 'Graph supplied an invalid or excessive Retry-After. Retry the complete audit later.'
+    }
+    return [Math]::Max(1, $seconds)
+}
+
+function Wait-AuditRetry {
+    param([int]$Seconds)
+    if ($Seconds -gt $script:RemainingDelaySeconds) { throw 'Graph audit retry budget exhausted.' }
+    $script:RemainingDelaySeconds -= $Seconds
+    Start-Sleep -Seconds $Seconds
+}
+
+# Only call with a collection GET or the GET-only batch built below.
+function Invoke-AuditRead {
+    param([Parameter(Mandatory)][scriptblock]$Read)
+    for ($attempt = 0; ; $attempt++) {
+        try { $text = (& $Read) -join "`n" }
+        catch {
+            if ($_.Exception.Data['AzureCliRetryable'] -ne $true -or $_.Exception.Data['AzureCliThrottled'] -ne $true) { throw }
+            Wait-AuditRetry (Get-ThrottleDelay $_.Exception.Data['RetryAfter'] $attempt)
+            continue
+        }
+        try { $page = $text | ConvertFrom-Json -NoEnumerate -DateKind String -ErrorAction Stop }
+        catch { throw 'Invalid JSON from Microsoft Graph. No audit report was written.' }
+        if ($page -isnot [pscustomobject]) { throw 'Graph did not return a single collection envelope.' }
+        return $page
+    }
+}
 
 function Get-GraphCollection {
     [CmdletBinding()]
@@ -69,16 +118,16 @@ function Get-GraphCollection {
             throw "Microsoft Graph returned an unsafe pagination URL; refusing to forward credentials"
         }
 
-        $response = Invoke-AzChecked rest --method GET --url $nextLink | ConvertFrom-Json
+        $response = Invoke-AuditRead { Invoke-AzChecked rest --method GET --url $nextLink }
         if (-not $response -or $response.value -isnot [array]) {
-            throw "Microsoft Graph returned an invalid collection response for '$nextLink'"
+            throw 'Microsoft Graph returned an invalid collection response.'
         }
-        if ($response.'@odata.nextLink' -and $response.'@odata.nextLink' -isnot [string]) {
+        $nextLink = Get-AuditField $response '@odata.nextLink'
+        if ($null -ne $nextLink -and ($nextLink -isnot [string] -or [string]::IsNullOrWhiteSpace($nextLink))) {
             throw 'Microsoft Graph returned an invalid pagination link'
         }
 
         foreach ($item in $response.value) { $items.Add($item) }
-        $nextLink = $response.'@odata.nextLink'
     }
 
     return $items
@@ -142,6 +191,7 @@ foreach ($sp in $spList) {
     if (-not $sp.id -or -not [guid]::TryParse($sp.id, [ref]([guid]::Empty))) {
         throw 'Microsoft Graph returned a service principal without a valid object ID'
     }
+    if ($spById.ContainsKey($sp.id)) { throw 'Duplicate service principal ID. Refusing an ambiguous inventory.' }
     $spById[$sp.id] = $sp
     if ($sp.appId) { $spByAppId[$sp.appId] = $sp }
 }
@@ -187,36 +237,60 @@ while ($pending.Count -gt 0) {
         $byRequestId[$requestId] = $entry
         $requests.Add(@{ id = $requestId; method = 'GET'; url = $parsed.PathAndQuery.Substring('/v1.0'.Length) })
     }
-    $batchPath = Join-Path ([IO.Path]::GetTempPath()) ("oauth-read-batch-$([guid]::NewGuid().ToString('N')).json")
-    try {
-        Write-OwnerOnlyReport -Path $batchPath -Content (@{ requests = @($requests) } | ConvertTo-Json -Depth 8)
-        $batch = Invoke-AzChecked rest --method POST --url 'https://graph.microsoft.com/v1.0/$batch' `
-            --headers 'Content-Type=application/json' --body "@$batchPath" | ConvertFrom-Json
-    } finally {
-        Remove-Item -LiteralPath $batchPath -Force -ErrorAction SilentlyContinue
-    }
-    if (-not $batch -or $batch.responses -isnot [array] -or $batch.responses.Count -ne $requests.Count) {
-        throw 'Microsoft Graph returned an incomplete batch response; refusing a partial report.'
-    }
-    $responseIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($response in $batch.responses) {
-        $responseId = [string]$response.id
-        if (-not $byRequestId.ContainsKey($responseId) -or -not $responseIds.Add($responseId) -or
-            $response.status -ne 200 -or $response.body.value -isnot [array]) {
-            throw 'Microsoft Graph returned a failed or malformed batch item; refusing a partial report.'
-        }
-        $entry = $byRequestId[$responseId]
-        foreach ($assignment in $response.body.value) {
-            if ($assignment.principalId -ne $entry.SpId -or -not $assignment.resourceId -or -not $assignment.appRoleId) {
-                throw 'Microsoft Graph returned an invalid client app-role assignment; refusing a partial report'
+    $batchAttempt = 0
+    while ($requests.Count) {
+        $batchPath = Join-Path ([IO.Path]::GetTempPath()) ("oauth-read-batch-$([guid]::NewGuid().ToString('N')).json")
+        try {
+            Write-OwnerOnlyReport -Path $batchPath -Content (@{ requests = @($requests) } | ConvertTo-Json -Depth 8)
+            $batch = Invoke-AuditRead {
+                Invoke-AzChecked rest --method POST --url 'https://graph.microsoft.com/v1.0/$batch' `
+                    --headers 'Content-Type=application/json' --body "@$batchPath"
             }
-            $assignmentsBySpId[$entry.SpId].Add($assignment)
+        } finally {
+            Remove-Item -LiteralPath $batchPath -Force -ErrorAction SilentlyContinue
         }
-        $link = $response.body.'@odata.nextLink'
-        if ($null -ne $link -and $link -isnot [string]) {
-            throw 'Microsoft Graph returned an invalid app-role nextLink.'
+        if ($batch.responses -isnot [array] -or $batch.responses.Count -ne $requests.Count) {
+            throw 'Microsoft Graph returned an incomplete batch response. No partial report was written.'
         }
-        if ($link) { $pending.Enqueue(@{ SpId = $entry.SpId; Uri = $link; Page = $entry.Page + 1 }) }
+        $responseIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $retryIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $delay = 0
+        foreach ($response in $batch.responses) {
+            $responseId = $response.id
+            if ($responseId -isnot [string] -or -not $byRequestId.ContainsKey($responseId) -or
+                -not $responseIds.Add($responseId) -or ($response.status -isnot [long] -and $response.status -isnot [int])) {
+                throw 'Microsoft Graph returned an invalid batch response ID or status.'
+            }
+            if ($response.status -eq 429) {
+                $headers = Get-AuditField $response 'headers'
+                if ($null -ne $headers -and $headers -isnot [pscustomobject]) { throw 'Malformed batch headers.' }
+                $seconds = Get-ThrottleDelay (Get-AuditField $headers 'Retry-After') $batchAttempt
+                $delay = [Math]::Max($delay, $seconds)
+                [void]$retryIds.Add($responseId)
+                continue
+            }
+            if ($response.status -ne 200 -or $response.body.value -isnot [array]) {
+                throw 'Microsoft Graph returned a failed or malformed batch item. No partial report was written.'
+            }
+            $entry = $byRequestId[$responseId]
+            $byRequestId.Remove($responseId)
+            foreach ($assignment in $response.body.value) {
+                if ($assignment.principalId -ne $entry.SpId -or -not $assignment.resourceId -or -not $assignment.appRoleId) {
+                    throw 'Microsoft Graph returned an invalid client app-role assignment. No partial report was written.'
+                }
+                $assignmentsBySpId[$entry.SpId].Add($assignment)
+            }
+            $link = Get-AuditField $response.body '@odata.nextLink'
+            if ($null -ne $link -and ($link -isnot [string] -or [string]::IsNullOrWhiteSpace($link))) {
+                throw 'Microsoft Graph returned an invalid app-role nextLink.'
+            }
+            if ($link) { $pending.Enqueue(@{ SpId = $entry.SpId; Uri = $link; Page = $entry.Page + 1 }) }
+        }
+        if (-not $retryIds.Count) { break }
+        # Retry only the throttled subrequests, preserving their original IDs.
+        $requests = @($requests | Where-Object { $retryIds.Contains($_.id) })
+        Wait-AuditRetry $delay
+        $batchAttempt++
     }
 }
 
@@ -247,10 +321,12 @@ foreach ($subject in $subjects) {
     $redirectUris = @()
 
     # Collect all redirect URIs
-    if ($app.web.redirectUris) { $redirectUris += $app.web.redirectUris }
-    if ($app.spa.redirectUris) { $redirectUris += $app.spa.redirectUris }
-    if ($app.publicClient.redirectUris) { $redirectUris += $app.publicClient.redirectUris }
-    if ($sp.replyUrls) { $redirectUris += $sp.replyUrls }
+    foreach ($platform in 'web','spa','publicClient') {
+        $urls = Get-AuditField (Get-AuditField $app $platform) 'redirectUris'
+        if ($urls) { $redirectUris += $urls }
+    }
+    $replyUrls = Get-AuditField $sp 'replyUrls'
+    if ($replyUrls) { $redirectUris += $replyUrls }
     $redirectUris = @($redirectUris | Select-Object -Unique)
 
     # Check for suspicious redirect URIs
@@ -284,8 +360,8 @@ foreach ($subject in $subjects) {
     }
 
     # Check delegated permissions for this app
-    $servicePrincipalId = $sp.id
-    $appGrants = if ($servicePrincipalId) {
+    $servicePrincipalId = Get-AuditField $sp 'id'
+    $appGrants = if ($servicePrincipalId -and $grantsByClientId.ContainsKey($servicePrincipalId)) {
         @($grantsByClientId[$servicePrincipalId])
     } else {
         @()
@@ -313,10 +389,10 @@ foreach ($subject in $subjects) {
     if ($servicePrincipalId) {
         foreach ($assignment in $assignmentsBySpId[$servicePrincipalId]) {
             $resource = $spById[$assignment.resourceId]
-            $role = @($resource.appRoles | Where-Object { $_.id -eq $assignment.appRoleId })
+            $role = @((Get-AuditField $resource 'appRoles') | Where-Object { $_ -and $_.id -eq $assignment.appRoleId })
             $roleValue = if ($assignment.appRoleId -eq '00000000-0000-0000-0000-000000000000') {
                 'DEFAULT_ACCESS'
-            } elseif ($role.Count -eq 1 -and $role[0].value) {
+            } elseif ($role.Count -eq 1 -and (Get-AuditField $role[0] 'value')) {
                 $role[0].value
             } else {
                 'UNRESOLVED'
@@ -333,30 +409,33 @@ foreach ($subject in $subjects) {
     }
 
     # Check if multi-tenant
-    if ($identity.signInAudience -in @('AzureADMultipleOrgs', 'AzureADandPersonalMicrosoftAccount', 'PersonalMicrosoftAccount')) {
-        $risks += "MULTI_TENANT:$($identity.signInAudience)"
+    $audience = Get-AuditField $identity 'signInAudience'
+    if ($audience -in @('AzureADMultipleOrgs', 'AzureADandPersonalMicrosoftAccount', 'PersonalMicrosoftAccount')) {
+        $risks += "MULTI_TENANT:$audience"
     }
 
     # Build finding
     if ($risks.Count -gt 0) {
+        $uniqueFlags = @($risks | Sort-Object -Unique)
         $findings += [PSCustomObject]@{
             AppName           = $identity.displayName
             AppId             = $identity.appId
             ObjectId          = $identity.id
             ObjectType        = if ($app) { 'ApplicationRegistration' } else { 'ServicePrincipal' }
             ServicePrincipalId = $servicePrincipalId
-            ServicePrincipalType = $sp.servicePrincipalType
+            ServicePrincipalType = Get-AuditField $sp 'servicePrincipalType'
             LocalRegistrationPresent = [bool]$app
-            AppOwnerOrganizationId = $sp.appOwnerOrganizationId
-            CreatedDate       = $app.createdDateTime
-            SignInAudience    = $identity.signInAudience
+            AppOwnerOrganizationId = Get-AuditField $sp 'appOwnerOrganizationId'
+            CreatedDate       = Get-AuditField $app 'createdDateTime'
+            SignInAudience    = $audience
             RedirectUriCount  = $redirectUris.Count
             SuspiciousUris    = ($suspiciousUris -join '; ')
             HighPrivilegePerms = ($highPrivPerms | Select-Object -Unique) -join '; '
             DelegatedPermissions = ($appGrants | ForEach-Object { "$($_.resourceId):$($_.scope) [$($_.consentType)]" }) -join '; '
             ApplicationPermissions = ($applicationPermissions | Select-Object -Unique) -join '; '
-            RiskFlags         = ($risks | Select-Object -Unique) -join '; '
-            RiskScore         = $risks.Count
+            RiskFlags         = $uniqueFlags -join '; '
+            RiskScore         = $uniqueFlags.Count
+            RiskHitCount      = $risks.Count
         }
     }
 }
@@ -370,11 +449,11 @@ if ($outputDirectory -and -not (Test-Path -LiteralPath $outputDirectory)) {
     New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 }
 if ($findings.Count -eq 0) {
-    $header = '"AppName","AppId","ObjectId","ObjectType","ServicePrincipalId","ServicePrincipalType","LocalRegistrationPresent","AppOwnerOrganizationId","CreatedDate","SignInAudience","RedirectUriCount","SuspiciousUris","HighPrivilegePerms","DelegatedPermissions","ApplicationPermissions","RiskFlags","RiskScore"'
+    $header = '"AppName","AppId","ObjectId","ObjectType","ServicePrincipalId","ServicePrincipalType","LocalRegistrationPresent","AppOwnerOrganizationId","CreatedDate","SignInAudience","RedirectUriCount","SuspiciousUris","HighPrivilegePerms","DelegatedPermissions","ApplicationPermissions","RiskFlags","RiskScore","RiskHitCount"'
     Write-OwnerOnlyReport -Content ($header + [Environment]::NewLine) -Path $OutputPath
     Write-Host "No findings matched the documented audit checks. A new header-only CSV was written to $OutputPath. This is not a complete effective-access or safety assessment." -ForegroundColor Green
 } else {
-    $findings = $findings | Sort-Object -Property RiskScore -Descending
+    $findings = @($findings | Sort-Object -Property RiskScore -Descending -Stable)
     # Quoting CSV does not stop spreadsheet formula interpretation. Neutralize
     # untrusted text only in the export; retain original values for analysis.
     $csvFindings = foreach ($finding in $findings) {

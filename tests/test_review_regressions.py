@@ -301,16 +301,33 @@ if (-not $failed -or $manifest.state -ne 'prepared' -or $manifest.conditionalAcc
 class QueryReviewTests(unittest.TestCase):
     def test_correlation_keeps_old_counterpart_but_only_new_matches_emit(self):
         # Timestamp fixture: old sign-in + newly ingested consent and the inverse.
-        def emits(signin_ingested, consent_ingested, now=120):
-            return max(signin_ingested, consent_ingested) > now-60
-        self.assertTrue(emits(10, 100))
-        self.assertTrue(emits(100, 10))
+        def emits(signin_ingested, consent_ingested, now=240):
+            return max(signin_ingested, consent_ingested) > now-120
+        self.assertTrue(emits(10, 121))
+        self.assertTrue(emits(121, 10))
+        self.assertFalse(emits(120, 10))
         self.assertFalse(emits(10, 20))
         source=(ROOT/'detection/analytics-rules.kql').read_text()
         rule1=source.split('// RULE 2:')[0]
         self.assertIn('on $left.ConsentUserId == $right.SignInUserId', rule1)
-        self.assertIn('max_of(ConsentIngested, SignInIngested) > ago(1h)', rule1)
-        self.assertNotIn('| where ingestion_time() > ago(1h)', rule1)
+        self.assertIn('max_of(ConsentIngested, SignInIngested) > ago(2h)', rule1)
+        self.assertNotIn('| where ingestion_time() > ago(2h)', rule1)
+        self.assertEqual(source.count('> ago(2h)'), 4)
+        self.assertEqual(source.count('EvidenceKey = hash_sha256(tostring(pack_array('), 4)
+        self.assertIn('pack_array(DirectoryId, TargetType, TargetObjectId, TimeGenerated)', source)
+        self.assertIn('pack_array(AADTenantId, AppIdUsed, AppName, TimeGenerated)', source)
+
+    def test_high_privilege_hunt_matches_the_audit_as_whole_permission_names(self):
+        audit = (ROOT/'hardening/Audit-OAuthApps.ps1').read_text()
+        hunt = (ROOT/'detection/hunting-queries.kql').read_text()
+        scopes = re.findall(r"'([^']+)'", audit.split('$HighPrivilegeScopes = @(',1)[1].split(')',1)[0])
+        selected = re.findall(r'"([^"]+)"', hunt.split('let HighPrivilegeScopes = dynamic([',1)[1].split(']);',1)[0])
+        self.assertEqual(len(set(scopes)), 17)
+        self.assertEqual(scopes, selected)
+        self.assertIn('split(GrantValue, " ")', hunt)
+        self.assertIn('Permission in~ (HighPrivilegeScopes)', hunt)
+        self.assertIn('let CorporateNetworks = dynamic([]);', hunt)
+        self.assertNotIn('Full inventory of redirect URIs', hunt)
 
     def test_host_family_refresh_and_exact_suffix_matching(self):
         source=(ROOT/'detection/analytics-rules.kql').read_text()
@@ -340,7 +357,8 @@ class QueryReviewTests(unittest.TestCase):
     def test_rules_do_not_group_empty_entity_sets_or_send_unsupported_subtechniques(self):
         source=(ROOT/'scripts/Deploy-Lab.ps1').read_text()
         self.assertIn('aggregationKind = "AlertPerResult"', source)
-        self.assertRegex(source, r'groupingConfiguration\s*=\s*@\{\s*enabled\s*=\s*\$false')
+        self.assertRegex(source, r'groupingConfiguration\s*=\s*@\{\s*enabled\s*=\s*\$true')
+        self.assertIn('groupByCustomDetails  = @("EvidenceKey")', source)
         self.assertNotIn('subTechniques         = $rule.subTechniques', source)
         self.assertNotIn('"fallbackResourceIds": ["placeholder"]', source)
 
