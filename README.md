@@ -361,7 +361,14 @@ script. Review the actual low-impact list and verified-publisher/tenant-owned
 application conditions before enabling user consent. See
 [configure user consent](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/configure-user-consent).
 
-This updates the tenant's authorization policy, not a lab-scoped resource.
+Deployment and hardening use PowerShell's High confirmation level. With
+default preferences, review each change interactively. Preview with `-WhatIf`.
+When a tenant consent change is planned, the script asks for that approval
+before creating the report-only Conditional Access policy. Declining at this
+stage leaves any prepared manifest available for review and makes no Graph
+policy changes. Resources already deployed in Sentinel remain in place.
+The separate `-ConfirmTenantId` check still applies. Review low-impact
+permission classifications before approving a tenant-wide change.
 Combined deployments check tenant confirmation, exclusions, subscription,
 manifest, and policy evidence before writing Sentinel resources. A declined
 Sentinel action reports partial completion and stops before hardening. A

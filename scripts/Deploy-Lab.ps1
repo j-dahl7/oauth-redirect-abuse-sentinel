@@ -68,7 +68,7 @@
     Preview removal of this lab's owned Sentinel resources.
 #>
 
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
 param(
     [Parameter(Mandatory)]
     [string]$ResourceGroup,
