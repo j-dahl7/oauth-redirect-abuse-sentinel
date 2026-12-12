@@ -265,7 +265,7 @@ $rules = @(
         description = "Detects OAuth consent grants where the user session shows phishing risk indicators."
         severity    = "High"
         query       = @"
-// Keep correlation history on both sides; emit only newly ingested matches.
+// Keep full correlation history. Hourly runs overlap by an hour.
 let PhishingWindow = 15m;
 let RiskySignIns = SigninLogs
     | where TimeGenerated > ago(1d)
@@ -289,8 +289,8 @@ AuditLogs
 | extend ConsentPermissions = tostring(TargetResources[0].modifiedProperties)
 | join kind=inner (RiskySignIns) on `$left.ConsentUserId == `$right.SignInUserId, DirectoryId
 | where TimeGenerated between (SignInTime .. (SignInTime + PhishingWindow))
-| where max_of(ConsentIngested, SignInIngested) > ago(1h)
-| project
+| where max_of(ConsentIngested, SignInIngested) > ago(2h)
+| project EvidenceKey = hash_sha256(tostring(pack_array(DirectoryId, TargetType, TargetObjectId, ConsentUserId, Id, TimeGenerated))),
     TimeGenerated,
     ConsentUserId,
     UserPrincipalName = ConsentInitiatedBy,
@@ -319,7 +319,7 @@ let SuspiciousHostRegex = @"^([a-z0-9-]+\.)*(ngrok\.io|ngrok-free\.app|ngrok-fre
 let ApprovedHttpLoopbackHosts = dynamic(["localhost", "127.0.0.1"]);
 AuditLogs
 | where TimeGenerated > ago(1d)
-| where ingestion_time() > ago(1h)
+| where ingestion_time() > ago(2h)
 | where OperationName in ("Add application", "Update application")
 | mv-expand ModifiedProperty = TargetResources[0].modifiedProperties
 | where ModifiedProperty.displayName == "AppAddress"
@@ -358,7 +358,7 @@ AuditLogs
 | extend AppObjectId = tostring(TargetResources[0].id)
 | where RedirectHost matches regex SuspiciousHostRegex
     or (RedirectScheme == "http" and RedirectHost !in~ (ApprovedHttpLoopbackHosts))
-| project
+| project EvidenceKey = hash_sha256(tostring(pack_array(AADTenantId, AppObjectId, Id, TimeGenerated, RedirectUri))),
     TimeGenerated,
     OperationName,
     AppName,
@@ -429,10 +429,10 @@ SigninLogs
     Users = make_set(UserPrincipalName, 10),
     ErrorCodes = make_set(ResultType),
     IPs = make_set(IPAddress, 10)
-    by AppName, AppIdUsed, bin(TimeGenerated, 1h)
-| where LastIngested > ago(1h)
+    by AADTenantId, AppName, AppIdUsed, bin(TimeGenerated, 1h)
+| where LastIngested > ago(2h)
 | where ErrorCount > 3 or DistinctUsers > 2
-| project
+| project EvidenceKey = hash_sha256(tostring(pack_array(AADTenantId, AppIdUsed, AppName, TimeGenerated))),
     TimeGenerated,
     AppName,
     AppIdUsed,
@@ -477,9 +477,9 @@ AuditLogs
     FirstConsent = min(TimeGenerated),
     LastConsent = max(TimeGenerated)
     by DirectoryId, TargetType, TargetObjectId, bin(TimeGenerated, TimeWindow)
-| where LastIngested > ago(1h)
+| where LastIngested > ago(2h)
 | where DistinctConsentUsers >= ConsentUserThreshold
-| project
+| project EvidenceKey = hash_sha256(tostring(pack_array(DirectoryId, TargetType, TargetObjectId, TimeGenerated))),
     TimeGenerated,
     DirectoryId, TargetType, TargetObjectId,
     AppDisplayNames,
@@ -626,14 +626,16 @@ foreach ($state in $ruleStates) {
             techniques            = $rule.techniques
             eventGroupingSettings = @{ aggregationKind = "AlertPerResult" }
             entityMappings        = $rule.entityMappings
+            customDetails         = @{ EvidenceKey = 'EvidenceKey' }
             enabled               = $RulesEnabled
             incidentConfiguration = @{
                 createIncident        = $true
                 groupingConfiguration = @{
-                    enabled               = $false
+                    enabled               = $true
                     reopenClosedIncident  = $false
                     lookbackDuration      = "PT5H"
-                    matchingMethod        = "AllEntities"
+                    matchingMethod        = "Selected"
+                    groupByCustomDetails  = @("EvidenceKey")
                 }
             }
         }
@@ -845,7 +847,7 @@ if ($RulesEnabled) {
     Write-Host "     A rerun rewrites each rule from this repository; if you edited a rule in the"
     Write-Host "     portal, enable it on the Active rules tab instead. A later run without"
     Write-Host "     -EnableRules disables the rules again. Enable them before generating test"
-    Write-Host "     activity: each rule alerts only on matches with rows ingested in the hour before a run."
+    Write-Host "     activity: each rule alerts only on matches with rows ingested in the two hours before a run."
 }
 Write-Host "  3. Open Workbooks > 'OAuth Security Dashboard' to see the dashboard"
 Write-Host "  4. Run the hunting queries in detection/hunting-queries.kql"
