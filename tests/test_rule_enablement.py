@@ -98,6 +98,7 @@ function global:New-TemporaryFile {
 
 $parameters = @{ ResourceGroup = 'lab-rg'; WorkspaceName = 'lab-law' }
 if ($env:RULE_STATE_DESTROY -eq 'true') { $parameters.Destroy = $true } else { $parameters.SkipAudit = $true }
+if ($env:RULE_STATE_INTERACTIVE -ne 'true') { $parameters.Confirm = $false }
 if ($env:RULE_STATE_SWITCH) { $parameters[$env:RULE_STATE_SWITCH] = $true }
 if ($env:RULE_STATE_WHATIF -eq 'true') { $parameters.WhatIf = $true }
 
@@ -156,6 +157,7 @@ class RuleEnablementTests(unittest.TestCase):
             completed = subprocess.run(
                 ["pwsh", "-NoLogo", "-NoProfile", *([] if answers else ["-NonInteractive"]), "-File", str(harness)],
                 env={**os.environ, "RULE_STATE_DEPLOY_SCRIPT": str(DEPLOY_SCRIPT),
+                     "RULE_STATE_INTERACTIVE": str(bool(answers)).lower(),
                      "RULE_STATE_SWITCH": switch, "RULE_STATE_WHATIF": str(whatif).lower(),
                      "RULE_STATE_EXISTING": existing, "RULE_STATE_ECHO": echo,
                      "RULE_STATE_DESTROY": str(destroy).lower()},
@@ -167,7 +169,7 @@ class RuleEnablementTests(unittest.TestCase):
         return json.loads(result_lines[0])
 
     def test_mixed_confirmations_return_partial_result(self):
-        result = self.run_deploy("Confirm", answers="y\nn\na\n")
+        result = self.run_deploy(answers="y\nn\na\n")
         self.assertIn("Partial Deployment", result["error"] or "", result)
         self.assertIn(RULE_NAMES[1], result["error"])
         self.assertEqual(len(result["puts"]), len(RULE_NAMES))

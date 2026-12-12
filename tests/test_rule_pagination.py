@@ -107,10 +107,10 @@ function global:New-TemporaryFile {
 $failure = $null
 try {
     if ($env:PAGINATION_ACTION -eq 'destroy') {
-        & $env:SESSION_DEPLOY_SCRIPT -ResourceGroup lab-rg -WorkspaceName lab-law -Destroy
+        & $env:SESSION_DEPLOY_SCRIPT -Confirm:$false -ResourceGroup lab-rg -WorkspaceName lab-law -Destroy
     }
     else {
-        & $env:SESSION_DEPLOY_SCRIPT -ResourceGroup lab-rg -WorkspaceName lab-law -SkipAudit
+        & $env:SESSION_DEPLOY_SCRIPT -Confirm:$false -ResourceGroup lab-rg -WorkspaceName lab-law -SkipAudit
     }
 }
 catch { $failure = $_.Exception.Message }
