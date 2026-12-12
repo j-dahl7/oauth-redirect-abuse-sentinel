@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="https://nineliveszerotrust.com/"><img src="https://raw.githubusercontent.com/j-dahl7/j-dahl7/7f740e91fb563554111dc37f13e59f8d0e969581/assets/nine-lives-banner.png" width="100%" alt="Nine Lives, Zero Trust — Curiosity Verified." /></a>
+</p>
+
 # OAuth Redirect Abuse Detection Lab
 
 A hands-on lab deploying Sentinel detection content for OAuth redirect abuse,
