@@ -132,7 +132,8 @@ class RuleEnablementContractTests(unittest.TestCase):
         # make "enabled" the state an operator gets without asking for it.
         self.assertIsNone(re.search(r"\[switch\]\s*\$EnableRules\s*=", script))
         self.assertEqual(len(re.findall(r"\$RulesEnabled\s*=(?!=)", script)), 1)
-        self.assertIsNone(re.search(r"(?im)^\s*enabled\s*=\s*\$true\b", script))
+        self.assertEqual(len(re.findall(r"(?im)^\s*enabled\s*=\s*\$true\b", script)), 1)
+        self.assertRegex(script, r"groupingConfiguration\s*=\s*@\{\s*enabled\s*=\s*\$true")
         self.assertIn(".PARAMETER EnableRules", script)
         self.assertRegex(
             script, r"Without this switch the\s+rules are created or updated disabled"
@@ -189,7 +190,15 @@ class RuleEnablementTests(unittest.TestCase):
                 self.assertIs(properties.get("enabled"), enabled)
                 # Incident settings stay ready for the moment an operator opts in.
                 self.assertIs(properties["incidentConfiguration"]["createIncident"], True)
-                self.assertIs(properties["incidentConfiguration"]["groupingConfiguration"]["enabled"], False)
+                grouping = properties["incidentConfiguration"]["groupingConfiguration"]
+                self.assertIs(grouping["enabled"], True)
+                self.assertIs(grouping["reopenClosedIncident"], False)
+                self.assertEqual(grouping["matchingMethod"], "Selected")
+                self.assertEqual(grouping["groupByCustomDetails"], ["EvidenceKey"])
+                self.assertEqual(properties["customDetails"], {"EvidenceKey": "EvidenceKey"})
+                self.assertIn("EvidenceKey = hash_sha256(", properties["query"])
+                self.assertIn("> ago(2h)", properties["query"])
+                self.assertEqual(properties["queryFrequency"], "PT1H")
                 self.assertEqual(properties["eventGroupingSettings"], {"aggregationKind": "AlertPerResult"})
         self.assertEqual(result["tempFilesLeft"], 0, result)
         return requests

@@ -62,6 +62,7 @@ function Invoke-OAuthAzText {
         $providerCode = $null
         $reason = $null
         $isNotFound = $false
+        $retryAfter = $null
         if ($errorText -match '(?im)^\s*(?:ERROR:\s*)?\(([A-Za-z][A-Za-z0-9_.]{0,79})\)') {
             $providerCode = $Matches[1]
             $isNotFound = $providerCode -in @('ResourceGroupNotFound', 'ResourceNotFound', 'Request_ResourceNotFound')
@@ -73,7 +74,13 @@ function Invoke-OAuthAzText {
             $reason = $Matches.reason
             $bodyText = $Matches.body
             try {
-                $candidateCode = [string](($bodyText | ConvertFrom-Json -ErrorAction Stop).error.code)
+                $details = $bodyText | ConvertFrom-Json -AsHashtable -DateKind String -ErrorAction Stop
+                $candidateCode = [string]$details['error']['code']
+                if ($reason -eq 'Too Many Requests' -and $details['headers'] -is [Collections.IDictionary]) {
+                    foreach ($key in $details['headers'].Keys) {
+                        if ($key -ieq 'Retry-After') { $retryAfter = $details['headers'][$key] }
+                    }
+                }
                 if ($candidateCode -match '^[A-Za-z][A-Za-z0-9_.]{0,79}$') { $providerCode = $candidateCode }
                 $isNotFound = $reason -eq 'Not Found' -and $providerCode -in @('ResourceGroupNotFound', 'ResourceNotFound', 'Request_ResourceNotFound')
             }
@@ -86,6 +93,11 @@ function Invoke-OAuthAzText {
         $failure = [System.InvalidOperationException]::new("Azure CLI command failed with exit code $exitCode$errorCode.")
         $failure.Data['AzureCliExitCode'] = $exitCode
         $failure.Data['AzureCliRetryable'] = $providerCode -in @('TooManyRequests', 'Throttled', 'ServiceUnavailable', 'InternalServerError', 'GatewayTimeout', 'PrincipalNotFound', 'Request_ResourceNotFound') -or $reason -in @('Too Many Requests', 'Internal Server Error', 'Service Unavailable', 'Gateway Timeout')
+        # Metadata only. The OAuth inventory may retry throttled reads. This
+        # transport never retries a policy write or any other command itself.
+        $failure.Data['AzureCliThrottled'] = $reason -eq 'Too Many Requests' -or
+            (-not $reason -and $providerCode -in @('TooManyRequests', 'Throttled'))
+        if ($null -ne $retryAfter) { $failure.Data['RetryAfter'] = $retryAfter }
         # Only an explicit Graph/HTTP rejection is safe to retry as a new POST.
         # Connection failures, timeouts, 5xx and unrecognized diagnostics remain ambiguous.
         $failure.Data['DefinitiveRejection'] = $reason -in @('Bad Request', 'Unauthorized', 'Forbidden') -and [bool]$providerCode

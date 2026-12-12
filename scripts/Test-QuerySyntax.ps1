@@ -41,7 +41,7 @@ $required = @{
     3 = $consentTarget
 }
 for ($index=0; $index -lt $queries.Count; $index++) {
-    Assert-Query -Query $queries[$index].Groups[1].Value.Replace('`$', '$') -Name "Rule $($index+1)" -RequiredStringColumns $required[$index]
+    Assert-Query -Query $queries[$index].Groups[1].Value.Replace('`$', '$') -Name "Rule $($index+1)" -RequiredStringColumns ($required[$index] + @('EvidenceKey'))
 }
 $hunts = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../detection/hunting-queries.kql') -Raw
 # The trailing consent review is a standalone query, separate from Hunt 5.

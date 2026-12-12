@@ -37,7 +37,7 @@ AuditLogs
 // HUNT 2: OAuth Sign-ins from Non-Corporate IPs
 // Purpose: Find OAuth app authentications from unexpected locations
 // -----------------------------------------------------------------------------
-let CorporateNetworks = dynamic(["203.0.113.0/24", "198.51.100.0/24"]);   // your IPv4 ranges
+let CorporateNetworks = dynamic([]);                                      // reviewed IPv4 ranges
 let CorporateNetworksV6 = dynamic([]);                                    // your IPv6 ranges, if any
 // Populate only with immutable AppId values that your tenant has reviewed.
 // An empty list suppresses nothing; application display names are attacker-controlled.
@@ -74,9 +74,14 @@ SigninLogs
 let HighPrivilegeScopes = dynamic([
     "Mail.Read", "Mail.ReadWrite", "Mail.Send",
     "Files.ReadWrite.All", "Files.Read.All",
-    "User.ReadWrite.All", "Directory.ReadWrite.All",
+    "User.ReadWrite.All", "User.Read.All",
+    "Directory.ReadWrite.All", "Directory.Read.All",
     "Sites.ReadWrite.All", "MailboxSettings.ReadWrite",
-    "Contacts.ReadWrite", "People.Read.All"
+    "Contacts.ReadWrite", "People.Read.All",
+    "RoleManagement.ReadWrite.Directory",
+    "Application.ReadWrite.All",
+    "AppRoleAssignment.ReadWrite.All",
+    "Policy.ReadWrite.ConditionalAccess"
 ]);
 let RecentServicePrincipals = AuditLogs
 | where TimeGenerated > ago(14d)
@@ -106,17 +111,20 @@ AuditLogs
 | where array_length(ClientIds) == 1 and array_length(Permissions) > 0
 | extend ClientServicePrincipalId = tolower(tostring(ClientIds[0])),
     ClientDisplayName = tostring(ClientNames[0])
-| mv-expand Permission = Permissions to typeof(string)
-| where Permission has_any (HighPrivilegeScopes)
+// Delegated grants can contain a space-separated set of scopes.
+// Match whole permission names, including dotted application role names.
+| mv-expand GrantValue = Permissions to typeof(string)
+| mv-expand Permission = split(GrantValue, " ") to typeof(string)
+| where Permission in~ (HighPrivilegeScopes)
 | join kind=inner (RecentServicePrincipals) on ClientServicePrincipalId
 | where TimeGenerated >= CreatedAt
 | summarize Scopes = make_set(Permission), FirstGrant = min(TimeGenerated), LastGrant = max(TimeGenerated)
     by ClientServicePrincipalId, ClientDisplayName, CreatedAt, CreatedBy
 
 // -----------------------------------------------------------------------------
-// HUNT 4: OAuth Redirect URI Inventory
-// Purpose: Full inventory of redirect URIs across all app registrations
-// Run via Graph API (PowerShell) — KQL for audit trail only
+// HUNT 4: Recorded redirect URI changes
+// Purpose: Inspect retained AppAddress audit records for the first target.
+// Use the separate Graph audit for current registration and reply URLs.
 // -----------------------------------------------------------------------------
 AuditLogs
 | where TimeGenerated > ago(90d)
