@@ -23,11 +23,11 @@ $ConditionalAccessPoliciesUrl='https://graph.microsoft.com/v1.0/identity/conditi
 
 @unittest.skipUnless(shutil.which('pwsh'), 'PowerShell 7.6 required')
 class ReviewRuntimeTests(unittest.TestCase):
-    def run_ps(self, source):
+    def run_ps(self, source, answers=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'test.ps1'
             path.write_text(source, encoding='utf-8')
-            result = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', str(path)],
+            result = subprocess.run(['pwsh', '-NoProfile', *([] if answers else ['-NonInteractive']), '-File', str(path)], input=answers,
                 env={**os.environ, 'LAB_ROOT': str(ROOT), 'REVIEW_TEMP': directory, 'NATIVE_PYTHON': sys.executable},
                 capture_output=True, text=True, timeout=45)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
@@ -195,12 +195,38 @@ foreach ($global:fault in @('failed','drift')) {
     $global:policy=$null
     $path=Join-Path $env:REVIEW_TEMP "$global:fault.json"
     $failed=$false
-    try { & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') }
+    try { & $script -Confirm:$false -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') }
     catch { $failed=$true }
     $record=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     if (-not $failed -or $global:deleteCount -or $global:patchCount -or $record.state -ne 'ca-create-uncertain' -or $record.conditionalAccess.id -ne 'cccccccc-cccc-cccc-cccc-cccccccccccc') { throw 'Failed to preserve uncertain creation' }
 }
 ''')
+
+    def test_tenant_consent_decline_never_strands_a_new_policy(self):
+        self.run_ps(r"""
+$ErrorActionPreference='Stop'
+$global:writes=0
+function global:az {
+    $global:LASTEXITCODE=0
+    $request=$args -join ' '
+    if ($request -match '^account show') { return '{"tenantId":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}' }
+    if ($request -match '--method GET' -and $request -match 'authorizationPolicy') {
+        return '{"id":"authorizationPolicy","defaultUserRolePermissions":{"permissionGrantPoliciesAssigned":["managePermissionGrantsForSelf.microsoft-user-default-legacy"]}}'
+    }
+    if ($request -match '--method GET') { return '{"value":[]}' }
+    $global:writes++
+    throw 'Unexpected mutation'
+}
+$script=Join-Path $env:LAB_ROOT 'hardening/Set-OAuthHardening.ps1'
+$path=Join-Path $env:REVIEW_TEMP 'manifest.json'
+$declined=$false
+try { & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') }
+catch { $declined=$_.Exception.Message -match 'Consent-policy update was declined' }
+$record=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+if (-not $declined -or $global:writes -or $record.state -ne 'prepared' -or $record.conditionalAccess.id) {
+    throw 'Consent approval did not precede Graph writes.'
+}
+""", answers="n\n")
 
     def test_disabled_consent_survives_full_apply_rerun_and_rollback(self):
         self.run_ps(r'''
@@ -228,7 +254,7 @@ function global:az {
 }
 $script=Join-Path $env:LAB_ROOT 'hardening/Set-OAuthHardening.ps1'
 $path=Join-Path $env:REVIEW_TEMP 'manifest.json'
-1..2 | ForEach-Object { & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') }
+1..2 | ForEach-Object { & $script -Confirm:$false -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') }
 $manifest=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
 if ($manifest.authorizationPolicy.intendedPermissionGrantPoliciesAssigned.Count -ne 0 -or $global:postCount -ne 1 -or $global:patchCount -ne 0) { throw 'Disabled consent or idempotent apply failed' }
 $validManifest=[IO.File]::ReadAllText($path)
@@ -239,11 +265,11 @@ foreach ($case in @('malformed','interrupted','unknown')) {
     else { $record.state='unexpected' }
     [IO.File]::WriteAllText($path,($record | ConvertTo-Json -Depth 20))
     $failed=$false
-    try { & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -Rollback } catch { $failed=$true }
+    try { & $script -Confirm:$false -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -Rollback } catch { $failed=$true }
     if (-not $failed -or $global:deleteCount -or $global:patchCount) { throw 'Unsafe rollback' }
 }
 [IO.File]::WriteAllText($path,$validManifest)
-& $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -Rollback
+& $script -Confirm:$false -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -Rollback
 if ($global:deleteCount -ne 1 -or $global:patchCount -ne 0) { throw 'Disabled consent rollback changed state' }
 ''')
 
@@ -265,10 +291,10 @@ function global:az {
 $script=Join-Path $env:LAB_ROOT 'hardening/Set-OAuthHardening.ps1'
 $path=Join-Path $env:REVIEW_TEMP 'manifest.json'
 $failed=$false
-try { & $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') } catch { $failed=$true }
+try { & $script -Confirm:$false -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') } catch { $failed=$true }
 $manifest=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
 if (-not $failed -or $manifest.state -ne 'prepared' -or $manifest.conditionalAccess.id) { throw 'Explicit rejected POST was treated as uncertain' }
-& $script -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -Rollback
+& $script -Confirm:$false -ManifestPath $path -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -Rollback
 ''')
 
 

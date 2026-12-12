@@ -333,10 +333,10 @@ class OAuthScriptContractTests(unittest.TestCase):
             # Owned resources remain mutation-free in both deployment and cleanup previews.
             $global:rulesJson = Get-OwnedRulesJson
             $global:workbooksJson = Get-OwnedWorkbookJson
-            $deployPreview = & $env:OAUTH_DEPLOY_SCRIPT `
+            $deployPreview = & $env:OAUTH_DEPLOY_SCRIPT -Confirm:$false `
                 -ResourceGroup 'rg-lab' -WorkspaceName 'law-lab' -SkipAudit -WhatIf 6>&1 |
                 Out-String
-            $destroyPreview = & $env:OAUTH_DEPLOY_SCRIPT `
+            $destroyPreview = & $env:OAUTH_DEPLOY_SCRIPT -Confirm:$false `
                 -ResourceGroup 'rg-lab' -WorkspaceName 'law-lab' -Destroy -WhatIf 6>&1 |
                 Out-String
             if ($deployPreview -notmatch 'Deployment preview complete; no changes applied') {
@@ -362,7 +362,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             $global:workbooksJson = '[]'
             $collisionMessage = ''
             try {
-                $null = & $env:OAUTH_DEPLOY_SCRIPT `
+                $null = & $env:OAUTH_DEPLOY_SCRIPT -Confirm:$false `
                     -ResourceGroup 'rg-lab' -WorkspaceName 'law-lab' -SkipAudit 6>&1
             } catch {
                 $collisionMessage = $_.Exception.Message
@@ -386,7 +386,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             } | ConvertTo-Json -Depth 8 -Compress
             $markerMessage = ''
             try {
-                $null = & $env:OAUTH_DEPLOY_SCRIPT `
+                $null = & $env:OAUTH_DEPLOY_SCRIPT -Confirm:$false `
                     -ResourceGroup 'rg-lab' -WorkspaceName 'law-lab' -Destroy 6>&1
             } catch {
                 $markerMessage = $_.Exception.Message
@@ -408,7 +408,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             $global:workbooksJson = ConvertTo-Json -InputObject @($foreignWorkbook) -Depth 8 -Compress
             $workbookMessage = ''
             try {
-                $null = & $env:OAUTH_DEPLOY_SCRIPT `
+                $null = & $env:OAUTH_DEPLOY_SCRIPT -Confirm:$false `
                     -ResourceGroup 'rg-lab' -WorkspaceName 'law-lab' -Destroy 6>&1
             } catch {
                 $workbookMessage = $_.Exception.Message
@@ -423,7 +423,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             # A real cleanup targets all and only the five deterministically owned resources.
             $global:rulesJson = Get-OwnedRulesJson
             $global:workbooksJson = Get-OwnedWorkbookJson
-            $destroyOutput = & $env:OAUTH_DEPLOY_SCRIPT `
+            $destroyOutput = & $env:OAUTH_DEPLOY_SCRIPT -Confirm:$false `
                 -ResourceGroup 'rg-lab' -WorkspaceName 'law-lab' -Destroy 6>&1 |
                 Out-String
             if ($destroyOutput -notmatch 'Owned Sentinel resources destroyed') {
@@ -487,7 +487,7 @@ class OAuthScriptContractTests(unittest.TestCase):
                 throw 'WhatIf attempted to create a temporary file'
             }
 
-            $output = & $env:OAUTH_HARDENING_SCRIPT `
+            $output = & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                 -ManifestPath $manifestPath -WhatIf 6>&1 | Out-String
             if ($output -notmatch 'Would persist owner-only manifest') {
                 throw "Preview manifest summary was missing: $output"
@@ -545,7 +545,7 @@ class OAuthScriptContractTests(unittest.TestCase):
 
             $message = ''
             try {
-                & $env:OAUTH_HARDENING_SCRIPT `
+                & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                     -ConfirmTenantId $tenantId `
                     -ExcludedUserIds @($excludedId) `
                     -ManifestPath (Join-Path $env:OAUTH_TEST_DIR 'manifest.json') 6>&1
@@ -604,7 +604,7 @@ class OAuthScriptContractTests(unittest.TestCase):
 
             $wrongTenantMessage = ''
             try {
-                & $env:OAUTH_HARDENING_SCRIPT `
+                & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                     -ConfirmTenantId 'dddddddd-dddd-dddd-dddd-dddddddddddd' `
                     -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') `
                     -ManifestPath (Join-Path $env:OAUTH_TEST_DIR 'wrong-tenant.json') 6>&1
@@ -617,7 +617,7 @@ class OAuthScriptContractTests(unittest.TestCase):
 
             $exclusionMessage = ''
             try {
-                & $env:OAUTH_HARDENING_SCRIPT `
+                & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                     -ConfirmTenantId $tenantId `
                     -ExcludedUserIds @() `
                     -ManifestPath (Join-Path $env:OAUTH_TEST_DIR 'empty-exclusions.json') 6>&1
@@ -695,7 +695,7 @@ class OAuthScriptContractTests(unittest.TestCase):
 
             $message = ''
             try {
-                & $env:OAUTH_HARDENING_SCRIPT `
+                & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                     -ConfirmTenantId $tenantId `
                     -ExcludedUserIds @($excludedId) `
                     -ManifestPath $manifestPath 6>&1
@@ -774,7 +774,7 @@ class OAuthScriptContractTests(unittest.TestCase):
                 throw "Unexpected mocked az call: $request"
             }
 
-            & $env:OAUTH_HARDENING_SCRIPT `
+            & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                 -ConfirmTenantId $tenantId `
                 -ExcludedUserIds @($excludedId) `
                 -ManifestPath $manifestPath 6>&1 | Out-Null
@@ -838,7 +838,7 @@ class OAuthScriptContractTests(unittest.TestCase):
 
             $initialMessage = ''
             try {
-                & $env:OAUTH_HARDENING_SCRIPT `
+                & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                     -ConfirmTenantId $tenantId `
                     -ExcludedUserIds @($excludedId) `
                     -ManifestPath $manifestPath 6>&1 | Out-Null
@@ -857,11 +857,11 @@ class OAuthScriptContractTests(unittest.TestCase):
                 $message = ''
                 try {
                     if ($mode -eq 'rollback') {
-                        & $env:OAUTH_HARDENING_SCRIPT `
+                        & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                             -ConfirmTenantId $tenantId `
                             -ManifestPath $manifestPath -Rollback 6>&1 | Out-Null
                     } else {
-                        & $env:OAUTH_HARDENING_SCRIPT `
+                        & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                             -ConfirmTenantId $tenantId `
                             -ExcludedUserIds @($excludedId) `
                             -ManifestPath $manifestPath 6>&1 | Out-Null
@@ -960,7 +960,7 @@ class OAuthScriptContractTests(unittest.TestCase):
                 throw "Unexpected mocked az call: $request"
             }
 
-            & $env:OAUTH_HARDENING_SCRIPT `
+            & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                 -ConfirmTenantId $tenantId `
                 -ExcludedUserIds @($excludedId) `
                 -ManifestPath $manifestPath 6>&1 | Out-Null
@@ -969,7 +969,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             }
 
             $global:mutations = @()
-            & $env:OAUTH_HARDENING_SCRIPT `
+            & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                 -ConfirmTenantId $tenantId `
                 -ExcludedUserIds @($excludedId) `
                 -ManifestPath $manifestPath 6>&1 | Out-Null
@@ -980,7 +980,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             $global:policy.state = 'enabled'
             $driftMessage = ''
             try {
-                & $env:OAUTH_HARDENING_SCRIPT `
+                & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                     -ConfirmTenantId $tenantId `
                     -ManifestPath $manifestPath `
                     -Rollback 6>&1 | Out-Null
@@ -999,7 +999,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             $global:injectConsentDriftAtRead = 2
             $consentRaceMessage = ''
             try {
-                & $env:OAUTH_HARDENING_SCRIPT `
+                & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                     -ConfirmTenantId $tenantId `
                     -ManifestPath $manifestPath `
                     -Rollback 6>&1 | Out-Null
@@ -1016,7 +1016,7 @@ class OAuthScriptContractTests(unittest.TestCase):
             $global:currentConsent = @('managepermissiongrantsforself.microsoft-user-default-low')
             $global:authorizationReads = 0
             $global:injectConsentDriftAtRead = 0
-            & $env:OAUTH_HARDENING_SCRIPT `
+            & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                 -ConfirmTenantId $tenantId `
                 -ManifestPath $manifestPath `
                 -Rollback 6>&1 | Out-Null
@@ -1031,7 +1031,7 @@ class OAuthScriptContractTests(unittest.TestCase):
                 throw "Rollback state was not durable: $($manifest.state)"
             }
 
-            & $env:OAUTH_HARDENING_SCRIPT `
+            & $env:OAUTH_HARDENING_SCRIPT -Confirm:$false `
                 -ConfirmTenantId $tenantId `
                 -ManifestPath $manifestPath `
                 -Rollback 6>&1 | Out-Null

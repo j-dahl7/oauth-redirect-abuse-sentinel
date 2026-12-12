@@ -43,7 +43,7 @@
     ./Set-OAuthHardening.ps1 -ConfirmTenantId '<tenant-guid>' -Rollback
 #>
 
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
 param(
     [Parameter()]
     [switch]$EnableConsentWorkflow,
@@ -372,7 +372,7 @@ function Write-OwnerOnlyManifest {
             [System.IO.File]::Move($temporaryPath, $fullPath, $false)
         }
     } finally {
-        Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $temporaryPath -Force -Confirm:$false -ErrorAction SilentlyContinue
     }
 
     Assert-OwnerOnlyManifest $fullPath
@@ -445,7 +445,7 @@ function Invoke-GraphJsonRequest {
             --body "@$($bodyFile.FullName)" `
             --headers 'Content-Type=application/json'
     } finally {
-        Remove-Item -LiteralPath $bodyFile.FullName -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $bodyFile.FullName -Force -Confirm:$false -ErrorAction SilentlyContinue
     }
 }
 
@@ -950,6 +950,19 @@ if (-not $tenantConfirmed) {
 # is atomically persisted before the authorization-policy write.
 Write-OwnerOnlyManifest -Manifest $manifest -Path $resolvedManifestPath
 
+# Obtain both approvals before a new CA policy can be created. A decline
+# leaves a prepared receipt, never an interrupted ca-created rollback state.
+$consentApproved = $false
+if ($consentState -eq 'original') {
+    if (-not $PSCmdlet.ShouldProcess(
+        'Tenant authorization policy',
+        'Restrict user consent to the reviewed default-low collection after verifying the report-only CA policy'
+    )) {
+        throw 'Consent-policy update was declined. No Graph policy changes were attempted in this run.'
+    }
+    $consentApproved = $true
+}
+
 if (-not $ownedPolicy) {
     if (-not $PSCmdlet.ShouldProcess('Conditional Access', "Create new policy: $CaDisplayName")) {
         throw 'CA-policy creation was declined; no tenant policy was changed.'
@@ -1007,11 +1020,8 @@ $consentState = Get-ConsentCollectionState `
     -Operation 'apply'
 
 if ($consentState -eq 'original') {
-    if (-not $PSCmdlet.ShouldProcess(
-        'Authorization Policy',
-        'Restrict user consent using the manifest-intended collection'
-    )) {
-        throw 'Consent-policy update was declined; the report-only CA policy and manifest were retained for rollback.'
+    if (-not $consentApproved) {
+        throw 'The consent plan changed after review. No consent update was attempted. Inspect the manifest and reconcile the CA policy manually.'
     }
     $consentBody = [ordered]@{
         defaultUserRolePermissions = [ordered]@{
