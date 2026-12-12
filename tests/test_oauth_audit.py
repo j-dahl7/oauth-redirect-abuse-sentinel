@@ -64,10 +64,14 @@ HARNESS = r'''
 $ErrorActionPreference='Stop'
 $global:fixture=Get-Content -LiteralPath $env:AUDIT_FIXTURE -Raw | ConvertFrom-Json -AsHashtable
 $global:requests=[Collections.Generic.List[string]]::new()
+function global:Start-Sleep {
+    param([int]$Seconds)
+    $global:requests.Add("wait:$Seconds")
+}
 function global:az {
     $global:LASTEXITCODE=0
     if ($args[0] -eq 'account' -and $args[1] -eq 'show') {
-        if ($global:fixture.accountFailure) {
+        if ($global:fixture['accountFailure']) {
             & $env:NATIVE_PYTHON -c 'import sys; sys.exit(7)'
             return
         }
@@ -80,6 +84,11 @@ function global:az {
         $body=Get-Content -LiteralPath $bodyPath -Raw | ConvertFrom-Json
         if ($body.requests.Count -gt 20) { throw 'Batch exceeds Graph limit' }
         $global:requests.Add($url)
+        if ($global:fixture['envelopeThrottle']) {
+            $global:fixture['envelopeThrottle']=$false
+            $global:LASTEXITCODE=1
+            return 'ERROR: Too Many Requests({"error":{"code":"429","message":"private-fixture"}})'
+        }
         $responses=@(foreach ($request in $body.requests) {
             if ($request.method -cne 'GET') { throw 'Batch attempted a cloud mutation' }
             $global:requests.Add('https://graph.microsoft.com/v1.0'+$request.url)
@@ -90,12 +99,18 @@ function global:az {
                 & $env:NATIVE_PYTHON -c 'import sys; sys.exit(int(sys.argv[1]))' $route.nativeFailure
                 return
             }
-            @{id=$request.id; status=200; body=$route}
+            if ($route['itemThrottle']) {
+                $after=$route['itemThrottle']
+                $route['itemThrottle']=$null
+                @{id=$request.id; status=429; headers=@{'retry-after'=$after}}
+            } else {
+                @{id=$request.id; status=200; body=$route}
+            }
         })
-        if ($global:fixture.batchFault -eq 'missing') { $responses=@() }
-        if ($global:fixture.batchFault -eq 'failed') { $responses[0].status=403 }
-        if ($global:fixture.batchFault -eq 'throttled') { $responses[0].status=429 }
-        if ($global:fixture.batchFault -eq 'duplicate') { $responses[1].id=$responses[0].id }
+        if ($global:fixture['batchFault'] -eq 'missing') { $responses=@() }
+        if ($global:fixture['batchFault'] -eq 'failed') { $responses[0].status=403 }
+        if ($global:fixture['batchFault'] -eq 'throttled') { $responses[0].status=429 }
+        if ($global:fixture['batchFault'] -eq 'duplicate') { $responses[1].id=$responses[0].id }
         [array]::Reverse($responses)
         return (@{responses=$responses} | ConvertTo-Json -Depth 20 -Compress)
     }
@@ -110,6 +125,11 @@ function global:az {
     if ($uri.Query -match 'page=') { $key += $uri.Query }
     if (-not $global:fixture.routes.ContainsKey($key)) { throw "Unexpected fixture URL: $key" }
     $response=$global:fixture.routes[$key]
+    if ($response['throttle']) {
+        $response['throttle']=$false
+        $global:LASTEXITCODE=1
+        return 'ERROR: Too Many Requests({"headers":{"Retry-After":"5"},"error":{"code":"TooManyRequests","message":"private-fixture"}})'
+    }
     if ($response.ContainsKey('nativeFailure')) {
         & $env:NATIVE_PYTHON -c 'import sys; print("denied-fixture-output"); sys.exit(int(sys.argv[1]))' $response.nativeFailure
         return
@@ -195,6 +215,61 @@ class OAuthAuditTests(unittest.TestCase):
         self.assertEqual(managed["ApplicationPermissions"].count("UNRESOLVED"), 2)
         self.assertIn("UNRESOLVED_APPLICATION_PERMISSION", managed["RiskFlags"])
         self.assertNotIn("HIGH_PRIV_APPLICATION_PERMISSION", managed["RiskFlags"])
+
+    def test_read_and_envelope_429_respect_delay_and_retry_only_failed_items(self):
+        scenario = fixture()
+        scenario["envelopeThrottle"] = True
+        scenario["routes"]["applications?page=2"]["throttle"] = True
+        for n, seconds in [(1, "3"), (3, "7")]:
+            scenario["routes"][f"servicePrincipals/{guid(n)}/appRoleAssignments"]["itemThrottle"] = seconds
+        result, rows, requests, _ = self.run_audit(scenario)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("private-fixture", result.stderr + result.stdout)
+        self.assertEqual([r for r in requests if r.startswith("wait:")], ["wait:5", "wait:2", "wait:7"])
+        self.assertEqual(len(rows), 4)
+        for n in (1, 2, 3, 9):
+            page = GRAPH + f"servicePrincipals/{guid(n)}/appRoleAssignments"
+            self.assertEqual(requests.count(page), 2 if n in (1, 3) else 1)
+        self.assertEqual(requests.count(GRAPH + f"servicePrincipals/{guid(3)}/appRoleAssignments?page=2"), 1)
+
+    def test_delay_limit_and_retry_budget_preserve_prior_report(self):
+        for seconds in ("31", "invalid", "-1"):
+            scenario = fixture()
+            scenario["routes"][f"servicePrincipals/{guid(3)}/appRoleAssignments"]["itemThrottle"] = seconds
+            result, _, requests, raw = self.run_audit(scenario, previous="prior")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Retry-After", result.stderr)
+            self.assertEqual(raw, "prior")
+            self.assertFalse(any(r.startswith("wait:") for r in requests))
+        scenario = fixture()
+        scenario["batchFault"] = "throttled"
+        result, _, requests, raw = self.run_audit(scenario, previous="prior")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(raw, "prior")
+        self.assertEqual([r for r in requests if r.startswith("wait:")], ["wait:2", "wait:4", "wait:8"])
+
+    def test_total_wait_budget_spans_distinct_pages(self):
+        scenario = fixture()
+        name = f"servicePrincipals/{guid(2)}/appRoleAssignments"
+        for n in range(5):
+            key = name if not n else f"{name}?page={n}"
+            scenario["routes"][key] = {**collection([], f"{name}?page={n+1}"), "itemThrottle": "30"}
+        result, _, requests, raw = self.run_audit(scenario, previous="prior")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("retry budget exhausted", result.stderr)
+        self.assertEqual(raw, "prior")
+        self.assertEqual(requests.count("wait:30"), 4)
+
+    def test_repeated_grants_have_one_score_per_distinct_flag(self):
+        scenario = fixture()
+        grants = scenario["routes"]["oauth2PermissionGrants?page=2"]["value"]
+        grants.extend([grants[0], {**grants[0], "scope": "mail.read"}])
+        result, rows, _, _ = self.run_audit(scenario)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        local = next(row for row in rows if row["AppId"] == guid(101))
+        self.assertEqual(local["RiskScore"], "1")
+        self.assertEqual(local["RiskHitCount"], "3")
+        self.assertEqual(len(local["RiskFlags"].split("; ")), 1)
 
     def test_incomplete_failed_and_duplicate_batch_items_never_export(self):
         for fault in ('missing', 'failed', 'throttled', 'duplicate'):

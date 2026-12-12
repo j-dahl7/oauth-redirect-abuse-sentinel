@@ -247,8 +247,8 @@ the read-only audit:
   `-EnableRules` sets the lab's rules back to disabled, including rules you
   enabled in the portal, and prints a notice for each rule it turns off.
 - Enable the rules before you generate test activity. Every rule emits only
-  matches with source rows ingested during the hour before a run, so a match
-  whose rows were all ingested more than an hour before an enabled rule's first
+  matches with source rows ingested during the two hours before a run, so a match
+  whose rows were all ingested more than two hours before an enabled rule's first
   run is never alerted.
 - `-EnableSentinelRules` is accepted as an alias for `-EnableRules`. Neither
   can be combined with `-Destroy`.
@@ -302,7 +302,7 @@ count but do not satisfy the distinct-user threshold.
 
 Once enabled, rules run hourly over a one-day event-time lookback. Rule 1 captures source
 `ingestion_time()` on both join inputs and emits only matches with either input
-ingested during the last hour. This retains an old counterpart when the other
+ingested during the last two hours. This retains an old counterpart when the other
 side arrives late. Rule 2 filters fresh source events before expansion; rules
 3/4 retain full fixed-bin context and emit only bins with newly ingested input.
 The ingestion-time policy must be available. Delays beyond the event lookback,
@@ -312,10 +312,14 @@ operator tuning; this is not an exactly-once delivery guarantee.
 Each result requests a separate alert. Rule 1 maps its user object ID and IP;
 rule 2 maps its initiating user and redirect URL. The aggregate rules keep their
 sets in result columns rather than mapping a set to a scalar entity identifier.
-Automatic incident grouping is disabled for all four rules so empty aggregate
-entity sets cannot collapse unrelated applications or victims. Review grouping
-after validating entity output in your own workspace. Sentinel service alert
-limits still apply. Incident creation stays on in every rule definition, so an
+A two-hour freshness gate on an hourly schedule allows one hour of overlap.
+The same evidence can create another alert. Each rule asks Sentinel to group
+alerts with the same `EvidenceKey` custom detail for five hours, without
+reopening closed incidents. Rules 1 and 2 derive the key from the audit event
+and target, including the consenting user or the redirect URI respectively.
+Rules 3 and 4 use the tenant, application or target, and UTC hour. Test grouping
+in the target workspace before enabling rules, especially when Defender XDR
+manages incident correlation. Sentinel service alert limits still apply. Incident creation stays on in every rule definition, so an
 enabled rule's alerts become incidents without a second edit; a disabled rule
 produces neither. Microsoft's scheduled-rule guide also says to leave incident
 creation enabled when Sentinel is onboarded to the Defender portal, where
@@ -330,7 +334,7 @@ Import the queries from `detection/hunting-queries.kql` into Sentinel Hunting:
 | 1. Enumerate Delegated Permissions | Observed user-consent events in retained logs | 90 days |
 | 2. Non-Corporate IP Sign-ins | OAuth app auth from unexpected locations | 30 days |
 | 3. New High-Privilege Service Principals | Recently provisioned client service principals with observed sensitive grants | 14 days |
-| 4. Redirect URI Inventory | Observed redirect URI change history in retained logs | 90 days |
+| 4. Recorded Redirect URI Changes | Observed redirect URI change history in retained logs | 90 days |
 | 5. Authorization Error Followed by New-IP Authentication | Authorization-error/new-IP-success triage lead; does not prove a redirect or relay | 7 days |
 
 Hunts 1 and 3 read the explicit `ServicePrincipal.ObjectID` client property on
@@ -341,7 +345,11 @@ display name. These hunts cover retained audit events rather than a complete
 current permission inventory. Hunt 5 deliberately correlates the same user ID
 and AppId; it does not detect Microsoft's cross-application error/redirect chain.
 
-**Hunt 2** requires customization — replace the `CorporateNetworks` variable with your organization's IP ranges.
+Both network lists in Hunt 2 start empty. Add reviewed corporate ranges to
+`CorporateNetworks` and `CorporateNetworksV6` before interpreting the output.
+Hunt 3 matches all 17 permission names in the PowerShell audit as whole names
+after splitting delegated scope lists. Hunt 4 shows first-target changes from
+retained logs. Use the separate Graph audit for current values.
 
 ---
 
@@ -432,14 +440,24 @@ of a local registration, and recorded owner-organization ID (when available), ke
 delegated and application permissions in separate columns, and retains API
 resource IDs so identical permission names are not confused across resources.
 Permission-name and URI flags are triage heuristics, not proof of maliciousness
-or an exhaustive privilege ranking. The numeric score counts matched flags.
+or an exhaustive privilege ranking. `RiskScore` counts distinct flags, ignoring case.
+`RiskHitCount` counts every hit, including repeated grants of the same permission.
 
 The existing **Directory.Read.All** read permission covers this complete audit
 path, with an endpoint-supported Entra role for delegated execution. The audit
 does not request or require extra Graph write permissions and performs only read operations. Up to 20 app-role collection GETs are sent
 inside each POST to Graph's `/$batch`; this envelope does not change cloud data.
 Every subresponse must be 200 with a valid collection, and each client keeps its
-own guarded continuation path. A partial or throttled batch aborts before export.
+own guarded continuation path. Strict mode and response checks stop the audit
+before export on incomplete, ambiguous or denied reads.
+
+For HTTP 429 the audit retries a collection read or a read-only batch envelope
+up to three times. A mixed batch retries only throttled items after the longest
+available `Retry-After` delay in seconds. When Azure CLI omits this header the
+audit backs off for 2, 4 and 8 seconds. An invalid delay, a request to wait over
+30 seconds, or a total wait over 120 seconds stops the audit with the previous
+report intact. Policy writes are never retried by this logic. See
+[Microsoft Graph throttling guidance](https://learn.microsoft.com/en-us/graph/throttling).
 Delegated grants are indexed once by client ID instead of rescanned per subject. See Microsoft's [delegated-grant list](https://learn.microsoft.com/en-us/graph/api/oauth2permissiongrant-list?view=graph-rest-1.0),
 [service-principal list](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-list?view=graph-rest-1.0),
 and [outbound app-role assignment list](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-list-approleassignments?view=graph-rest-1.0).
@@ -460,8 +478,8 @@ do not treat that older file as a result from the failed run.
 This is an Azure public-cloud, read-only snapshot and can encounter Graph
 replication delays or throttling. Batching reduces native CLI starts from roughly one per assignment page to
 one per 20 pages, while retaining all pages and per-item checks. It does not
-remove Graph throttling or establish a measured wall-clock time; a denied or
-throttled read fails the run and can be retried later.
+remove Graph throttling or establish a measured wall-clock time; a denied read or
+exhausted retry budget fails the run.
 An empty findings set means only that these checks found no candidates. It does
 not audit home-tenant registration settings for external apps, effective Azure
 RBAC/Entra roles, resource-specific consent, credential validity, sign-in activity,
@@ -575,7 +593,7 @@ rollback remains available for review before starting a new apply record.
 Check the rule status first. The rules are created disabled and do not run
 until you deploy with `-EnableRules` or enable them on the **Active rules** tab
 (see [Enable the Rules](#4-enable-the-rules)). A match whose rows were all
-ingested more than an hour before an enabled rule runs is not alerted, so enable
+ingested more than two hours before an enabled rule runs is not alerted, so enable
 the rules before you generate test events.
 
 Use the synthetic AppAddress cases in `tests/fixtures/appaddress-modifications.json`
