@@ -72,7 +72,7 @@ class NativeExitTests(unittest.TestCase):
                 throw 'Unexpected command in offline cleanup harness'
             }
             $output='';$failure=''
-            try { $output=& (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -ResourceGroup lab-rg -WorkspaceName lab-law -Destroy 6>&1 | Out-String } catch { $failure=$_.Exception.Message }
+            try { $output=& (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -ResourceGroup lab-rg -WorkspaceName lab-law -Destroy -Confirm:$false 6>&1 | Out-String } catch { $failure=$_.Exception.Message }
             if ($failure -notmatch 'exit code 7' -or $global:deletes -ne 1) { throw "Native deletion failure was not fatal: $failure" }
             if ($output -match 'resources destroyed|Deleted:') { throw 'Failed cleanup claimed success' }
             'OK'
