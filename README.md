@@ -79,7 +79,7 @@ failed authorization are never treated as successful cleanup.
 | 1 Workbook | Azure Workbook | OAuth Security Dashboard (consent timeline, error patterns, URI changes, top apps) |
 | Optional consent policy change | Entra ID | Tenant authorization-policy update; applied only with `-ApplyHardening` |
 | Optional CA Policy | Entra ID | Newly created report-only step-up policy; same-named policies are never adopted or updated |
-| 5 Hunting Queries | KQL files | Delegated permissions audit, non-corporate IPs, new high-priv apps, URI inventory, token replay |
+| 5 Hunting Queries | KQL files | Recorded grants, non-corporate IPs, new privileged clients, redirect changes, and new-IP authentication after an error |
 | 1 Audit Script | PowerShell | Enumerate all OAuth apps for suspicious redirect URIs and overprivileged permissions |
 
 ---
@@ -112,8 +112,11 @@ requirements for an appropriately consented client. An interactive Azure CLI
 login uses Microsoft's first-party client and its preauthorized permissions;
 this revision does not claim a live validation of those policy endpoints or
 that `az login --scope Policy.*` can grant extra scopes to that first-party app.
-Use `-WhatIf` to verify the exact tenant and all reads first. A failure stays
-fatal and reports only a bounded provider code, never a token or raw response.
+Verify the active tenant, subscription and workspace independently before
+deployment. The deployment preview skips the app audit. Run the [read-only
+audit](#oauth-app-audit) separately to check inventory access and preview
+[tenant hardening](#hardening-script-fails) separately to review policy reads.
+A failure stops the operation. Keep the report and diagnostics private.
 Do not add blanket token-claim gates that reject valid first-party authorization
 merely because the docs list a different permission name.
 
@@ -187,9 +190,11 @@ The script:
 5. Runs the OAuth app audit and saves a CSV report unless `-SkipAudit` is present
 
 `-WhatIf` performs discovery/read calls but skips guarded cloud writes, the
-ownership manifest, temporary request-body files, and the audit/CSV. It reports
-missing tenant confirmation or emergency-access exclusions without applying
-anything. It also reports the rule state a deployment would apply and names each
+ownership manifest, temporary request-body files, and the audit/CSV. With
+`-ApplyHardening` the preview also reads policy state and reports missing
+tenant confirmation or exclusions. A combined live run additionally checks
+the active subscription against the workspace before Sentinel writes.
+The preview reports the rule state a deployment would apply and names each
 enabled lab rule that a run without `-EnableRules` would disable. It does not
 validate KQL results or CA impact. `-SkipHardening` remains only as a deprecated
 compatibility switch; absence of `-ApplyHardening` is the normal safe default.
@@ -265,7 +270,7 @@ keep them running.
 
 Correlates `SigninLogs` risk indicators with `AuditLogs` consent events within a
 15-minute window using nonempty, case-normalized Entra user object IDs. UPN
-casing and renames do not control the join. The risk list follows the current
+casing and renames do not control the join. Compare the risk values in the query with your sign-in logs and the
 [Microsoft risk table](https://learn.microsoft.com/en-us/entra/id-protection/concept-identity-protection-risks),
 including verified threat actor IP, suspicious MFA approval, anomalous token,
 and threat intelligence. Values still depend on the emitted tenant schema.
