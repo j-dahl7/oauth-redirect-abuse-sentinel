@@ -103,6 +103,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$confirmed = [Collections.Generic.List[string]]::new()
+$declined = [Collections.Generic.List[string]]::new()
+function Assert-CompleteSentinelChanges {
+    param([string]$Operation)
+    if ($WhatIfPreference) { return }
+    Write-Host "$Operation confirmed ($($confirmed.Count)) $($confirmed -join ', ')"
+    if ($declined.Count) {
+        $effect = if ($Operation -eq 'Cleanup') { 'still present' } else { 'unchanged' }
+        throw "Partial $Operation. Skipped ($($declined.Count)), $effect - $($declined -join ', '). Inspect these resources before rerunning."
+    }
+}
+
 $PSNativeCommandUseErrorActionPreference = $true
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LabRoot = Split-Path -Parent $ScriptDir
@@ -196,6 +208,23 @@ if (-not $Destroy) {
 }
 Write-Host ""
 
+# Combined deployment must reject unsafe tenant inputs before Sentinel changes.
+$combinedApply = $ApplyHardening -and -not $SkipHardening -and -not $Destroy
+if ($combinedApply -and -not $WhatIfPreference) {
+    $account = Invoke-AzChecked account show --output json | ConvertFrom-Json -NoEnumerate
+    $parsed = [guid]::Empty
+    if ($account.tenantId -isnot [string] -or $ConfirmTenantId -ine $account.tenantId -or
+        -not [guid]::TryParseExact($ConfirmTenantId, 'D', [ref]$parsed) -or $parsed -eq [guid]::Empty) {
+        throw 'Tenant confirmation failed before Sentinel deployment. Verify -ConfirmTenantId and the active account.'
+    }
+    if (-not $ExcludedUserIds.Count) { throw 'Specify reviewed emergency-access user IDs before deployment.' }
+    foreach ($userId in $ExcludedUserIds) {
+        if (-not [guid]::TryParseExact($userId, 'D', [ref]$parsed) -or $parsed -eq [guid]::Empty) {
+            throw 'Invalid emergency-access exclusion before Sentinel deployment.'
+        }
+    }
+}
+
 # Verify prerequisites
 Write-Host "[0/5] Verifying prerequisites..." -ForegroundColor Yellow
 $workspace = Invoke-AzChecked monitor log-analytics workspace show `
@@ -207,6 +236,13 @@ if (-not $workspace) {
 }
 
 $workspaceId = $workspace.id
+if ($combinedApply -and -not $WhatIfPreference) {
+    if ($account.id -isnot [string] -or ($workspaceId -split '/')[2] -ne $account.id) {
+        throw 'Workspace subscription does not match the confirmed account.'
+    }
+    # Check the manifest and policy evidence too. The actual apply rechecks all inputs.
+    & "$LabRoot/hardening/Set-OAuthHardening.ps1" -ConfirmTenantId $ConfirmTenantId -ExcludedUserIds $ExcludedUserIds -ManifestPath $HardeningManifestPath -WhatIf
+}
 $customerId = $workspace.customerId
 Write-Host "  Workspace ID: $customerId" -ForegroundColor DarkGray
 
@@ -237,7 +273,7 @@ let RiskySignIns = SigninLogs
     | where isnotempty(SignInUserId)
     | where RiskLevelDuringSignIn in ("high", "medium")
         or RiskEventTypes_V2 has_any ("unfamiliarFeatures", "anonymizedIPAddress", "nationStateIP", "authenticatorPhishing", "anomalousToken", "investigationsThreatIntelligence", "maliciousIPAddress", "suspiciousBrowser")
-    | project SignInTime = TimeGenerated, SignInIngested, SignInUserId, UserPrincipalName, IPAddress, RiskLevelDuringSignIn, RiskEventTypes_V2, CorrelationId;
+    | project SignInTime = TimeGenerated, SignInIngested, SignInUserId, DirectoryId = tolower(tostring(AADTenantId)), UserPrincipalName, IPAddress, RiskLevelDuringSignIn, RiskEventTypes_V2, CorrelationId;
 AuditLogs
 | where TimeGenerated > ago(1d)
 | where OperationName == "Consent to application"
@@ -245,9 +281,13 @@ AuditLogs
 | where isnotempty(ConsentUserId)
 | extend ConsentInitiatedBy = tostring(InitiatedBy.user.userPrincipalName)
 | extend AppDisplayName = tostring(TargetResources[0].displayName)
-| extend AppId = tostring(TargetResources[0].id)
+| extend TargetObjectId = tolower(tostring(TargetResources[0].id)),
+    TargetType = tolower(tostring(TargetResources[0].type)),
+    DirectoryId = tolower(tostring(AADTenantId))
+| where isnotempty(TargetObjectId) and isnotempty(DirectoryId)
+| where TargetType in ("application", "serviceprincipal")
 | extend ConsentPermissions = tostring(TargetResources[0].modifiedProperties)
-| join kind=inner (RiskySignIns) on `$left.ConsentUserId == `$right.SignInUserId
+| join kind=inner (RiskySignIns) on `$left.ConsentUserId == `$right.SignInUserId, DirectoryId
 | where TimeGenerated between (SignInTime .. (SignInTime + PhishingWindow))
 | where max_of(ConsentIngested, SignInIngested) > ago(1h)
 | project
@@ -255,7 +295,7 @@ AuditLogs
     ConsentUserId,
     UserPrincipalName = ConsentInitiatedBy,
     AppDisplayName,
-    AppId,
+    DirectoryId, TargetType, TargetObjectId,
     ConsentPermissions,
     RiskLevel = RiskLevelDuringSignIn,
     RiskEvents = RiskEventTypes_V2,
@@ -422,22 +462,27 @@ AuditLogs
     ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
 | where isnotempty(ConsentUserId)
 | extend AppDisplayName = tostring(TargetResources[0].displayName)
-| extend AppId = tostring(TargetResources[0].id)
+| extend TargetObjectId = tolower(tostring(TargetResources[0].id)),
+    TargetType = tolower(tostring(TargetResources[0].type)),
+    DirectoryId = tolower(tostring(AADTenantId))
+| where isnotempty(TargetObjectId) and isnotempty(DirectoryId)
+| where TargetType in ("application", "serviceprincipal")
 | summarize
     LastIngested = max(SourceIngested),
+    AppDisplayNames = make_set(AppDisplayName, 10),
     ConsentEventCount = count(),
     DistinctConsentUsers = dcount(ConsentUserId),
     ConsentUserIds = make_set(ConsentUserId, 20),
     ConsentUsers = make_set(ConsentUser, 20),
     FirstConsent = min(TimeGenerated),
     LastConsent = max(TimeGenerated)
-    by AppDisplayName, AppId, bin(TimeGenerated, TimeWindow)
+    by DirectoryId, TargetType, TargetObjectId, bin(TimeGenerated, TimeWindow)
 | where LastIngested > ago(1h)
 | where DistinctConsentUsers >= ConsentUserThreshold
 | project
     TimeGenerated,
-    AppDisplayName,
-    AppId,
+    DirectoryId, TargetType, TargetObjectId,
+    AppDisplayNames,
     ConsentEventCount,
     DistinctConsentUsers,
     ConsentUserIds,
@@ -452,8 +497,9 @@ AuditLogs
 )
 
 $existingRules = @(Get-AllLabAlertRules -WorkspaceId $workspaceId)
+$subscriptionId = ($workspaceId -split '/')[2]
 $existingWorkbooks = @(
-    Invoke-AzChecked resource list `
+    Invoke-AzChecked resource list --subscription $subscriptionId `
         --resource-group $ResourceGroup `
         --resource-type Microsoft.Insights/workbooks `
         2>$null | ConvertFrom-Json
@@ -513,7 +559,6 @@ if ($existingWorkbook) {
     }
 }
 
-$subscriptionId = ($workspaceId -split '/')[2]
 $workbookResourceUrl = "/subscriptions/$subscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Insights/workbooks/${workbookId}?api-version=2022-04-01"
 
 if ($Destroy) {
@@ -529,6 +574,9 @@ if ($Destroy) {
                 --url "$workspaceId/providers/Microsoft.SecurityInsights/alertRules/$($state.ResourceId)?api-version=2024-03-01" `
                 2>$null
             Write-Host "  Deleted: $($state.Definition.displayName)" -ForegroundColor Green
+            $confirmed.Add($state.Definition.displayName)
+        } elseif (-not $WhatIfPreference) {
+            $declined.Add($state.Definition.displayName)
         }
     }
 
@@ -536,11 +584,15 @@ if ($Destroy) {
         if ($PSCmdlet.ShouldProcess($LabWorkbookTitle, 'Delete owned Sentinel workbook')) {
             $null = Invoke-AzChecked rest --method DELETE --url $workbookResourceUrl 2>$null
             Write-Host "  Deleted: $LabWorkbookTitle" -ForegroundColor Green
+            $confirmed.Add($LabWorkbookTitle)
+        } elseif (-not $WhatIfPreference) {
+            $declined.Add($LabWorkbookTitle)
         }
     } else {
         Write-Host "  Not found: $LabWorkbookTitle" -ForegroundColor DarkGray
     }
 
+    Assert-CompleteSentinelChanges -Operation 'Cleanup'
     $cleanupLabel = if ($WhatIfPreference) {
         'Cleanup preview complete; no resources were deleted.'
     } else {
@@ -591,7 +643,7 @@ foreach ($state in $ruleStates) {
     $ruleAction = if ($state.Existing) { "Updated" } else { "Created" }
 
     if ($PSCmdlet.ShouldProcess($rule.displayName, "$ruleAction Sentinel analytics rule ($ruleStateWord)")) {
-        $bodyFile = New-TemporaryFile
+        $bodyFile = New-TemporaryFile -Confirm:$false
         try {
             [System.IO.File]::WriteAllText($bodyFile.FullName, $ruleBody, [System.Text.Encoding]::UTF8)
             $result = Invoke-AzChecked rest --method PUT `
@@ -609,8 +661,11 @@ foreach ($state in $ruleStates) {
             Write-Host "    ${ruleAction}: $($result.name) ($ruleStateWord)" -ForegroundColor Green
         }
         finally {
-            Remove-Item $bodyFile.FullName -ErrorAction SilentlyContinue
+            Remove-Item $bodyFile.FullName -Confirm:$false -ErrorAction SilentlyContinue
         }
+        $confirmed.Add($rule.displayName)
+    } elseif (-not $WhatIfPreference) {
+        $declined.Add($rule.displayName)
     }
 }
 
@@ -716,7 +771,7 @@ $workbookBody = @{
 } | ConvertTo-Json -Depth 10
 
 if ($PSCmdlet.ShouldProcess($LabWorkbookTitle, "$workbookAction Sentinel workbook")) {
-    $bodyFile = New-TemporaryFile
+    $bodyFile = New-TemporaryFile -Confirm:$false
     try {
         [System.IO.File]::WriteAllText($bodyFile.FullName, $workbookBody, [System.Text.Encoding]::UTF8)
         $wbResult = Invoke-AzChecked rest --method PUT `
@@ -731,9 +786,14 @@ if ($PSCmdlet.ShouldProcess($LabWorkbookTitle, "$workbookAction Sentinel workboo
         }
     }
     finally {
-        Remove-Item $bodyFile.FullName -ErrorAction SilentlyContinue
+        Remove-Item $bodyFile.FullName -Confirm:$false -ErrorAction SilentlyContinue
     }
+    $confirmed.Add($LabWorkbookTitle)
+} elseif (-not $WhatIfPreference) {
+    $declined.Add($LabWorkbookTitle)
 }
+
+Assert-CompleteSentinelChanges -Operation 'Deployment'
 
 # --- Step 3: Apply Hardening ---
 if ($ApplyHardening -and -not $SkipHardening) {
