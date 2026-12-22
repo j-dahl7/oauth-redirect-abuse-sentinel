@@ -5,9 +5,9 @@ Add-Type -Path $KustoAssembly
 # These are documented column types, not a tenant data fixture. Dynamic payload
 # property presence and production matching still require a workspace check.
 # https://learn.microsoft.com/azure/azure-monitor/reference/tables/signinlogs
-$signins = '(TimeGenerated:datetime,AADTenantId:string,UserId:string,UserPrincipalName:string,IPAddress:string,AppDisplayName:string,AppId:string,ResourceDisplayName:string,ResultType:string,RiskLevelDuringSignIn:string,RiskEventTypes_V2:string,CorrelationId:string,Location:string,LocationDetails:dynamic,TokenIssuerType:string)'
+$signins = '(TimeGenerated:datetime,CreatedDateTime:datetime,AADTenantId:string,UserId:string,UserPrincipalName:string,IPAddress:string,AppDisplayName:string,AppId:string,ResourceDisplayName:string,ResultType:string,RiskLevelDuringSignIn:string,RiskEventTypes_V2:string,CorrelationId:string,Location:string,LocationDetails:dynamic,TokenIssuerType:string)'
 # https://learn.microsoft.com/azure/azure-monitor/reference/tables/auditlogs
-$audits = '(TimeGenerated:datetime,AADTenantId:string,OperationName:string,InitiatedBy:dynamic,TargetResources:dynamic,Id:string,CorrelationId:string)'
+$audits = '(TimeGenerated:datetime,ActivityDateTime:datetime,AADTenantId:string,OperationName:string,Result:string,InitiatedBy:dynamic,TargetResources:dynamic,Id:string,CorrelationId:string)'
 $tables = @(
     [Kusto.Language.Symbols.TableSymbol]::new('SigninLogs', $signins, 'Documented sign-in column types'),
     [Kusto.Language.Symbols.TableSymbol]::new('AuditLogs', $audits, 'Documented audit column types')
