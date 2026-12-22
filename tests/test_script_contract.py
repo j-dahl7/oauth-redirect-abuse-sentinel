@@ -186,6 +186,14 @@ class OAuthScriptContractTests(unittest.TestCase):
                 self.assertEqual(len(distinct), case["expectedDistinctUsers"])
                 self.assertEqual(len(distinct) >= 3, case["expectedAlert"])
 
+    def test_rule_1_and_hunt_5_compare_event_times(self):
+        rules = (ROOT / "detection" / "analytics-rules.kql").read_text(encoding="utf-8")
+        hunts = (ROOT / "detection" / "hunting-queries.kql").read_text(encoding="utf-8")
+        self.assertIn("SignInTime = coalesce(CreatedDateTime, TimeGenerated)", rules)
+        self.assertIn("| where ConsentTime between (SignInTime .. (SignInTime + PhishingWindow))", rules)
+        self.assertEqual(rules.count('| where Result =~ "success"'), 3)
+        self.assertEqual(hunts.count("Time = coalesce(CreatedDateTime, TimeGenerated)"), 2)
+
     def test_standalone_queries_match_the_deployed_queries(self):
         standalone = (ROOT / "detection" / "analytics-rules.kql").read_text(
             encoding="utf-8"
