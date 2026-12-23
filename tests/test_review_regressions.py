@@ -69,6 +69,8 @@ $owner='managePermissionGrantsForOwnedResource.custom'
 if ((@(Get-IntendedConsentCollection -Current @($owner)) -join ',') -ne $owner) { throw 'Resource-owned grant changed' }
 $result=@(Get-IntendedConsentCollection -Current @($owner,'managePermissionGrantsForSelf.microsoft-user-default-legacy'))
 if ($result.Count -ne 2 -or $result -notcontains $owner -or $result -notcontains 'managePermissionGrantsForSelf.microsoft-user-default-low') { throw 'Known default restriction wrong' }
+$managed=@($owner,'ManagePermissionGrantsForSelf.microsoft-user-default-recommended','ManagePermissionGrantsForSelf.microsoft-user-default-allow-consent-apps')
+if ((@(Get-IntendedConsentCollection -Current $managed) -join ',') -ne ($managed -join ',')) { throw 'Microsoft-managed consent policy changed' }
 $failed=$false
 try { Get-IntendedConsentCollection -Current @('managePermissionGrantsForSelf.custom-restrictive') } catch { $failed=$true }
 if (-not $failed) { throw 'Custom policy was widened' }

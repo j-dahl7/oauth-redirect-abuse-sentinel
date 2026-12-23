@@ -309,7 +309,12 @@ count but do not satisfy the distinct-user threshold.
 
 ### Scheduling and alert identity
 
-Once enabled, rules run hourly over a one-day event-time lookback. Rule 1 captures source
+Once enabled, rules run hourly. Rules 2, 3 and 4 read one day of events. Rule 1
+reads one day of sign-ins and three days of audit records, because a risk
+detection can arrive up to 48 hours after the sign-in. It compares
+`CreatedDateTime` with `ActivityDateTime`; `TimeGenerated` on a sign-in is when
+the record reached the workspace. Rules 1, 2 and 4 count only operations with the
+result `success`. Rule 1 captures source
 `ingestion_time()` on both join inputs and emits only matches with either input
 ingested during the last two hours. This retains an old counterpart when the other
 side arrives late. Rule 2 filters fresh source events before expansion; rules
@@ -366,9 +371,12 @@ retained logs. Use the separate Graph audit for current values.
 
 ### User Consent Restriction
 
-`Set-OAuthHardening.ps1` changes a recognized legacy default user-consent
-policy to `microsoft-user-default-low`. If self-service user consent is already
-disabled, it remains disabled. Existing resource-owner grants and unrelated
+`Set-OAuthHardening.ps1` changes the old open default,
+`microsoft-user-default-legacy`, to `microsoft-user-default-low`. If self-service
+user consent is already disabled, it remains disabled. The policies that Microsoft
+manages, `microsoft-user-default-recommended` and
+`microsoft-user-default-allow-consent-apps`, also stay unchanged: Microsoft updates
+them, and new tenants start with them. Existing resource-owner grants and unrelated
 policy entries are preserved. A custom self-consent policy stops the apply for
 review rather than being replaced with a possibly broader default.
 

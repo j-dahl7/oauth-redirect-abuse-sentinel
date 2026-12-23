@@ -152,13 +152,13 @@ let OAuthErrors = SigninLogs
     | where ResultType in ("65001", "65004", "70011", "700016", "70000", "7000218")
     | extend CorrelationUserId = tolower(UserId)
     | where isnotempty(CorrelationUserId) and isnotempty(AppId) and isnotempty(IPAddress) and isnotempty(AADTenantId)
-    | project ErrorTime = TimeGenerated, AADTenantId, CorrelationUserId, UserPrincipalName, ErrorIP = IPAddress, AppId, ResultType;
+    | project ErrorTime = coalesce(CreatedDateTime, TimeGenerated), AADTenantId, CorrelationUserId, UserPrincipalName, ErrorIP = IPAddress, AppId, ResultType;
 let SuccessfulSignIns = SigninLogs
     | where TimeGenerated > ago(7d)
     | where ResultType == "0"
     | extend CorrelationUserId = tolower(UserId)
     | where isnotempty(CorrelationUserId) and isnotempty(AppId) and isnotempty(IPAddress) and isnotempty(AADTenantId)
-    | project SuccessTime = TimeGenerated, AADTenantId, CorrelationUserId, UserPrincipalName, SuccessIP = IPAddress, AppId, TokenIssuerType;
+    | project SuccessTime = coalesce(CreatedDateTime, TimeGenerated), AADTenantId, CorrelationUserId, UserPrincipalName, SuccessIP = IPAddress, AppId, TokenIssuerType;
 OAuthErrors
 | join kind=inner (SuccessfulSignIns) on AADTenantId, CorrelationUserId, AppId
 | where SuccessTime > ErrorTime and SuccessTime <= ErrorTime + 30m

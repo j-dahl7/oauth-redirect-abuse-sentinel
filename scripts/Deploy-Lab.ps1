@@ -60,7 +60,7 @@
     After reviewing the queries, redeploy with the four analytics rules enabled.
 
 .EXAMPLE
-    ./Deploy-Lab.ps1 -ResourceGroup "rg-sentinel-lab" -WorkspaceName "law-sentinel-lab" -ApplyHardening
+    ./Deploy-Lab.ps1 -ResourceGroup "rg-sentinel-lab" -WorkspaceName "law-sentinel-lab" -ApplyHardening -ConfirmTenantId "<tenant-guid>" -ExcludedUserIds @("<break-glass-object-guid>")
     Deploy detection content and apply tenant hardening policies.
 
 .EXAMPLE
@@ -262,10 +262,13 @@ Write-Host "`n[1/5] $(if ($Destroy) { 'Validating owned Sentinel resources...' }
 $rules = @(
     @{
         displayName = "LAB - OAuth Consent After Risky Sign-in"
+        queryPeriod = "P3D"
         description = "Detects OAuth consent grants where the user session shows phishing risk indicators."
         severity    = "High"
         query       = @"
 // Keep full correlation history. Hourly runs overlap by an hour.
+// TimeGenerated is when a sign-in record reached the workspace. Compare event times instead.
+// Audit records go back three days because a risk detection can arrive up to 48 hours late.
 let PhishingWindow = 15m;
 let RiskySignIns = SigninLogs
     | where TimeGenerated > ago(1d)
@@ -273,13 +276,14 @@ let RiskySignIns = SigninLogs
     | where isnotempty(SignInUserId)
     | where RiskLevelDuringSignIn in ("high", "medium")
         or RiskEventTypes_V2 has_any ("unfamiliarFeatures", "anonymizedIPAddress", "nationStateIP", "authenticatorPhishing", "anomalousToken", "investigationsThreatIntelligence", "maliciousIPAddress", "suspiciousBrowser")
-    | project SignInTime = TimeGenerated, SignInIngested, SignInUserId, DirectoryId = tolower(tostring(AADTenantId)), UserPrincipalName, IPAddress, RiskLevelDuringSignIn, RiskEventTypes_V2, CorrelationId;
+    | project SignInTime = coalesce(CreatedDateTime, TimeGenerated), SignInIngested, SignInUserId, DirectoryId = tolower(tostring(AADTenantId)), UserPrincipalName, IPAddress, RiskLevelDuringSignIn, RiskEventTypes_V2, CorrelationId;
 AuditLogs
-| where TimeGenerated > ago(1d)
+| where TimeGenerated > ago(3d)
 | where OperationName == "Consent to application"
-| extend ConsentIngested = ingestion_time(), ConsentUserId = tolower(tostring(InitiatedBy.user.id))
+| extend ConsentTime = coalesce(ActivityDateTime, TimeGenerated), ConsentIngested = ingestion_time(), ConsentUserId = tolower(tostring(InitiatedBy.user.id))
 | where isnotempty(ConsentUserId)
 | extend ConsentInitiatedBy = tostring(InitiatedBy.user.userPrincipalName)
+| where Result =~ "success"
 | extend AppDisplayName = tostring(TargetResources[0].displayName)
 | extend TargetObjectId = tolower(tostring(TargetResources[0].id)),
     TargetType = tolower(tostring(TargetResources[0].type)),
@@ -288,10 +292,11 @@ AuditLogs
 | where TargetType in ("application", "serviceprincipal")
 | extend ConsentPermissions = tostring(TargetResources[0].modifiedProperties)
 | join kind=inner (RiskySignIns) on `$left.ConsentUserId == `$right.SignInUserId, DirectoryId
-| where TimeGenerated between (SignInTime .. (SignInTime + PhishingWindow))
+| where ConsentTime between (SignInTime .. (SignInTime + PhishingWindow))
 | where max_of(ConsentIngested, SignInIngested) > ago(2h)
 | project EvidenceKey = hash_sha256(tostring(pack_array(DirectoryId, TargetType, TargetObjectId, ConsentUserId, Id, TimeGenerated))),
     TimeGenerated,
+    SignInTime, ConsentTime,
     ConsentUserId,
     UserPrincipalName = ConsentInitiatedBy,
     AppDisplayName,
@@ -321,6 +326,7 @@ AuditLogs
 | where TimeGenerated > ago(1d)
 | where ingestion_time() > ago(2h)
 | where OperationName in ("Add application", "Update application")
+| where Result =~ "success"
 | mv-expand ModifiedProperty = TargetResources[0].modifiedProperties
 | where ModifiedProperty.displayName == "AppAddress"
 | extend NewAddressItems = parse_json(tostring(ModifiedProperty.newValue)),
@@ -461,6 +467,7 @@ AuditLogs
 | extend ConsentUserId = tolower(tostring(InitiatedBy.user.id)),
     ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
 | where isnotempty(ConsentUserId)
+| where Result =~ "success"
 | extend AppDisplayName = tostring(TargetResources[0].displayName)
 | extend TargetObjectId = tolower(tostring(TargetResources[0].id)),
     TargetType = tolower(tostring(TargetResources[0].type)),
@@ -617,7 +624,7 @@ foreach ($state in $ruleStates) {
             severity              = $rule.severity
             query                 = $rule.query
             queryFrequency        = "PT1H"
-            queryPeriod           = "P1D"
+            queryPeriod           = if ($rule.queryPeriod) { $rule.queryPeriod } else { "P1D" }
             triggerOperator       = "GreaterThan"
             triggerThreshold      = 0
             suppressionDuration   = "PT5H"
