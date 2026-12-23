@@ -228,6 +228,16 @@ class OAuthScriptContractTests(unittest.TestCase):
             4,
         )
 
+    def test_workbook_counts_only_successful_changes(self):
+        script = (ROOT / "scripts" / "Deploy-Lab.ps1").read_text(encoding="utf-8")
+        audit = [
+            line for line in script.splitlines()
+            if line.lstrip().startswith('"query": "AuditLogs')
+        ]
+        self.assertEqual(len(audit), 3)
+        for query in audit:
+            self.assertIn(r'\n| where Result =~ \"success\"\n', query)
+
     def test_documented_permissions_match_graph_endpoints(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
 

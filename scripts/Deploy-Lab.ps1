@@ -706,7 +706,7 @@ $workbookContent = @'
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AuditLogs\n| where OperationName == \"Consent to application\"\n| extend User = tostring(InitiatedBy.user.userPrincipalName)\n| extend App = tostring(TargetResources[0].displayName)\n| summarize Consents = count() by bin(TimeGenerated, 1d), App\n| render timechart",
+        "query": "AuditLogs\n| where OperationName == \"Consent to application\"\n| where Result =~ \"success\"\n| extend User = tostring(InitiatedBy.user.userPrincipalName)\n| extend App = tostring(TargetResources[0].displayName)\n| summarize Consents = count() by bin(TimeGenerated, 1d), App\n| render timechart",
         "timeContextFromParameter": "TimeRange",
         "size": 1,
         "title": "OAuth Consent Grants Over Time",
@@ -732,7 +732,7 @@ $workbookContent = @'
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AuditLogs\n| where OperationName in (\"Add application\", \"Update application\")\n| mv-expand ModifiedProperty = TargetResources[0].modifiedProperties\n| where ModifiedProperty.displayName == \"AppAddress\"\n| extend RedirectUris = tostring(ModifiedProperty.newValue)\n| extend AppName = tostring(TargetResources[0].displayName)\n| extend ModifiedBy = coalesce(tostring(InitiatedBy.user.userPrincipalName), tostring(InitiatedBy.app.displayName))\n| project TimeGenerated, AppName, RedirectUris, ModifiedBy\n| sort by TimeGenerated desc",
+        "query": "AuditLogs\n| where OperationName in (\"Add application\", \"Update application\")\n| where Result =~ \"success\"\n| mv-expand ModifiedProperty = TargetResources[0].modifiedProperties\n| where ModifiedProperty.displayName == \"AppAddress\"\n| extend RedirectUris = tostring(ModifiedProperty.newValue)\n| extend AppName = tostring(TargetResources[0].displayName)\n| extend ModifiedBy = coalesce(tostring(InitiatedBy.user.userPrincipalName), tostring(InitiatedBy.app.displayName))\n| project TimeGenerated, AppName, RedirectUris, ModifiedBy\n| sort by TimeGenerated desc",
         "timeContextFromParameter": "TimeRange",
         "size": 1,
         "title": "Recent Redirect URI Changes",
@@ -745,7 +745,7 @@ $workbookContent = @'
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AuditLogs\n| where OperationName == \"Consent to application\"\n| extend User = tostring(InitiatedBy.user.userPrincipalName)\n| extend App = tostring(TargetResources[0].displayName)\n| summarize ConsentCount = count() by App\n| sort by ConsentCount desc\n| take 10",
+        "query": "AuditLogs\n| where OperationName == \"Consent to application\"\n| where Result =~ \"success\"\n| extend User = tostring(InitiatedBy.user.userPrincipalName)\n| extend App = tostring(TargetResources[0].displayName)\n| summarize ConsentCount = count() by App\n| sort by ConsentCount desc\n| take 10",
         "timeContextFromParameter": "TimeRange",
         "size": 1,
         "title": "Top 10 Apps by Consent Count",
