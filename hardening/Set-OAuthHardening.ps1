@@ -534,6 +534,13 @@ function Get-IntendedConsentCollection {
     param([AllowEmptyCollection()][object[]]$Current)
     $selfPolicies = @($Current | Where-Object { $_ -like 'managePermissionGrantsForSelf.*' })
     if ($selfPolicies.Count -eq 0) { return $Current }
+    # Microsoft maintains these two built-in policies and starts new tenants on them.
+    # The first already requires an administrator for reading mail, calendars, chats,
+    # and all files or sites. Default-low could allow some of these again if the tenant
+    # classified them as low impact, so leave both policies unchanged.
+    $managed = @('managePermissionGrantsForSelf.microsoft-user-default-recommended',
+        'managePermissionGrantsForSelf.microsoft-user-default-allow-consent-apps')
+    if (@($selfPolicies | Where-Object { $_ -notin $managed }).Count -eq 0) { return $Current }
     $supported = @('managePermissionGrantsForSelf.microsoft-user-default-legacy',
         'managePermissionGrantsForSelf.microsoft-user-default-low')
     if (@($selfPolicies | Where-Object { $_ -notin $supported }).Count -gt 0) {
@@ -937,7 +944,11 @@ $consentState = Get-ConsentCollectionState `
 if ($WhatIfPreference) {
     Write-Host "  [WHATIF] Would persist owner-only manifest: $resolvedManifestPath" -ForegroundColor DarkYellow
     Write-Host '  [WHATIF] Would create, never adopt, one report-only CA policy and record its exact ID.' -ForegroundColor DarkYellow
-    Write-Host '  [WHATIF] Would then restrict user consent while preserving owned-resource grants.' -ForegroundColor DarkYellow
+    if ($consentState -eq 'original') {
+        Write-Host '  [WHATIF] Would then restrict user consent while preserving owned-resource grants.' -ForegroundColor DarkYellow
+    } else {
+        Write-Host '  [WHATIF] Would leave the user-consent policy unchanged.' -ForegroundColor DarkYellow
+    }
     return
 }
 
@@ -1098,7 +1109,7 @@ $manifest.appliedAtUtc = [DateTime]::UtcNow.ToString('o')
 $manifest.lastError = $null
 Write-OwnerOnlyManifest -Manifest $manifest -Path $resolvedManifestPath
 
-Write-Host '  User consent matches the reviewed intended collection (disabled consent stays disabled).' -ForegroundColor Green
+Write-Host '  User consent matches the reviewed intended collection (disabled consent and Microsoft-managed policies stay unchanged).' -ForegroundColor Green
 Write-Host "  CA policy remains report-only; exact ID: $ownedPolicyId" -ForegroundColor Green
 Write-Host "  Ownership/rollback manifest: $resolvedManifestPath" -ForegroundColor Green
 
