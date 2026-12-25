@@ -13,11 +13,11 @@
 //   sign-in from a flagged IP) shortly before granting consent.
 // -----------------------------------------------------------------------------
 // Keep full correlation history. Hourly runs overlap by an hour.
-// TimeGenerated is when a sign-in record reached the workspace. Compare event times instead.
-// Audit records go back three days because a risk detection can arrive up to 48 hours late.
+// Microsoft Entra says TimeGenerated on a sign-in record might not match the time of the sign-in. Compare event times instead.
+// Both tables go back three days because an offline risk detection can take up to 48 hours.
 let PhishingWindow = 15m;
 let RiskySignIns = SigninLogs
-    | where TimeGenerated > ago(1d)
+    | where TimeGenerated > ago(3d)
     | extend SignInIngested = ingestion_time(), SignInUserId = tolower(UserId)
     | where isnotempty(SignInUserId)
     | where RiskLevelDuringSignIn in ("high", "medium")
