@@ -282,6 +282,10 @@ Offline detections such as malicious IP and suspicious browser can arrive later;
 inspect `AADUserRiskEvents` separately when that connector is available. This
 rule does not claim to join that table or cover all later risk updates.
 
+A consent that Entra stopped as risky also matches. `ConsentOutcome` is `granted`
+or `blocked`, and the alert carries it as a custom detail. See
+[Blocked consent attempts](#blocked-consent-attempts).
+
 **MITRE:** T1566 (Phishing). The stable `2024-03-01` deployment payload uses the parent technique; it does not send unsupported `subTechniques`.
 
 ### Rule 2: Suspicious OAuth Redirect URI Registered (Medium)
@@ -303,18 +307,73 @@ in the same fixed UTC hour bin. A burst split across an hour boundary can be
 missed; this is not a rolling one-hour window. Repeated consent events from one user remain visible in the event
 count but do not satisfy the distinct-user threshold.
 
+Users whose consent Entra stopped as risky are counted in the same way.
+`GrantedUsers` and `BlockedUsers` count the two groups in a row. `ConsentOutcome`
+is `granted`, `blocked`, or `granted and blocked`, and the alert carries it as a
+custom detail. See [Blocked consent attempts](#blocked-consent-attempts) for how
+the two kinds of record are grouped.
+
 **MITRE:** T1566 (Phishing). The stable `2024-03-01` deployment payload uses the parent technique; it does not send unsupported `subTechniques`.
+
+### Blocked consent attempts
+
+Microsoft Entra can stop a user from consenting to an app when it rates the
+request as risky. An administrator must then approve the app. Microsoft calls this
+[risk-based step-up consent](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/configure-risk-based-step-up-consent).
+It is on by default and acts only where users may consent at all. Entra writes a
+`Consent to application` audit record with the result `failure` for the stopped
+attempt, and Microsoft asks defenders to
+[review each one](https://learn.microsoft.com/en-us/entra/architecture/security-operations-applications#end-user-stopped-due-to-risk-based-consent).
+
+Rules 1 and 4 and the two consent panels of the workbook keep such a record and
+mark it `blocked`. Microsoft's pages give the reason as `Risky application detected`
+or as `Microsoft.Online.Security.UserConsentBlockedForRiskyAppsException`.
+Microsoft's
+[Sentinel template](https://github.com/Azure/Azure-Sentinel/blob/master/Detections/AuditLogs/End-userconsentstoppedduetorisk-basedconsent.yaml)
+reads it from the modified property `MethodExecutionResult.`. The queries accept
+either text in `ResultReason` or in the modified properties of the first target.
+A failed consent with any other reason is left out, so an unrelated error does not
+count as an attempt.
+
+A blocked attempt keeps the High severity of its rule. Nothing was granted. The
+risky sign-in or the three users still need a look, and an administrator can still
+consent to the same app. Microsoft rates one stopped consent Medium, and its
+template alerts on every one. These two rules alert on a stopped consent only
+after a risky sign-in or with three users in one hour. Add Microsoft's template
+if you want an alert for each stopped consent.
+
+Check a blocked record of your own before you rely on this. No query ran in a
+tenant. The record shape comes from Microsoft's pages and template and from
+[public sample records](https://github.com/splunk/attack_data/tree/master/datasets/attack_techniques/T1528).
+Microsoft describes the record next to the error that a user sees when the admin
+consent workflow is off. It does not say whether Entra writes the same record when
+that workflow is on.
+
+In those samples Entra names the target of a blocked record as an application and
+the target of a grant as a service principal, with different object IDs. Rule 4
+groups by audited target type and object ID. Expect blocked users and granted
+users of one app in separate rows, each with its own threshold of three.
 
 ---
 
 ### Scheduling and alert identity
 
 Once enabled, rules run hourly. Rules 2, 3 and 4 read one day of events. Rule 1
-reads one day of sign-ins and three days of audit records, because a risk
-detection can arrive up to 48 hours after the sign-in. It compares
-`CreatedDateTime` with `ActivityDateTime`; `TimeGenerated` on a sign-in is when
-the record reached the workspace. Rules 1, 2 and 4 count only operations with the
-result `success`. Rule 1 captures source
+reads three days of sign-ins and three days of audit records. Microsoft says an
+offline risk detection can take
+[up to 48 hours](https://learn.microsoft.com/en-us/entra/id-protection/concept-risk-detection-types#real-time-and-offline-detections)
+to show, and Azure Monitor keeps a `TimeGenerated` value that is
+[up to two days older](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/log-standard-columns#timegenerated-column)
+than the time it received the record. Three days cover a record that arrives now
+and its counterpart from up to 48 hours earlier. Each run reads about three times
+as many sign-in rows as with one day.
+
+Rule 1 compares `CreatedDateTime` with `ActivityDateTime`. Microsoft's
+[page on interactive sign-ins](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/concept-interactive-sign-ins#timegenerated-field)
+says that `TimeGenerated` on a sign-in record might not match the time of the
+sign-in and that `CreatedDateTime` shows it. Rule 2 counts only operations with
+the result `success`. Rules 1 and 4 count a granted consent and a
+[blocked attempt](#blocked-consent-attempts). Rule 1 captures source
 `ingestion_time()` on both join inputs and emits only matches with either input
 ingested during the last two hours. This retains an old counterpart when the other
 side arrives late. Rule 2 filters fresh source events before expansion; rules

@@ -195,10 +195,18 @@ class RuleEnablementTests(unittest.TestCase):
                 self.assertIs(grouping["reopenClosedIncident"], False)
                 self.assertEqual(grouping["matchingMethod"], "Selected")
                 self.assertEqual(grouping["groupByCustomDetails"], ["EvidenceKey"])
-                self.assertEqual(properties["customDetails"], {"EvidenceKey": "EvidenceKey"})
+                # The two consent rules also put granted or blocked on the alert.
+                details = {"EvidenceKey": "EvidenceKey"}
+                if properties["displayName"] in (RULE_NAMES[0], RULE_NAMES[3]):
+                    details["ConsentOutcome"] = "ConsentOutcome"
+                    self.assertIn("ConsentOutcome", properties["query"])
+                self.assertEqual(properties["customDetails"], details)
                 self.assertIn("EvidenceKey = hash_sha256(", properties["query"])
                 self.assertIn("> ago(2h)", properties["query"])
                 self.assertEqual(properties["queryFrequency"], "PT1H")
+                # Rule 1 reads three days of sign-ins and audit records.
+                period = "P3D" if properties["displayName"] == RULE_NAMES[0] else "P1D"
+                self.assertEqual(properties["queryPeriod"], period)
                 self.assertEqual(properties["eventGroupingSettings"], {"aggregationKind": "AlertPerResult"})
         self.assertEqual(result["tempFilesLeft"], 0, result)
         return requests
