@@ -10,11 +10,13 @@
 // MITRE: T1566 (Phishing); stable deployment API accepts parent techniques.
 // Description: Detects OAuth consent grants where the user's sign-in session
 //   shows phishing risk indicators (risky sign-in, unfamiliar location, or
-//   sign-in from a flagged IP) shortly before granting consent.
+//   sign-in from a flagged IP) shortly before granting consent. A consent
+//   that Entra stopped as risky also matches and is marked "blocked".
 // -----------------------------------------------------------------------------
 // Keep full correlation history. Hourly runs overlap by an hour.
 // Microsoft Entra says TimeGenerated on a sign-in record might not match the time of the sign-in. Compare event times instead.
 // Both tables go back three days because an offline risk detection can take up to 48 hours.
+// ConsentOutcome is "granted", or "blocked" when Entra stopped the consent as risky. Other failed consents are left out.
 let PhishingWindow = 15m;
 let RiskySignIns = SigninLogs
     | where TimeGenerated > ago(3d)
@@ -29,7 +31,6 @@ AuditLogs
 | extend ConsentTime = coalesce(ActivityDateTime, TimeGenerated), ConsentIngested = ingestion_time(), ConsentUserId = tolower(tostring(InitiatedBy.user.id))
 | where isnotempty(ConsentUserId)
 | extend ConsentInitiatedBy = tostring(InitiatedBy.user.userPrincipalName)
-| where Result =~ "success"
 | extend AppDisplayName = tostring(TargetResources[0].displayName)
 | extend TargetObjectId = tolower(tostring(TargetResources[0].id)),
     TargetType = tolower(tostring(TargetResources[0].type)),
@@ -37,12 +38,19 @@ AuditLogs
 | where isnotempty(TargetObjectId) and isnotempty(DirectoryId)
 | where TargetType in ("application", "serviceprincipal")
 | extend ConsentPermissions = tostring(TargetResources[0].modifiedProperties)
+| extend ConsentReason = strcat(ResultReason, " ", tostring(TargetResources[0].modifiedProperties))
+| extend ConsentOutcome = case(
+    Result =~ "success", "granted",
+    Result =~ "failure" and (ConsentReason contains "UserConsentBlockedForRiskyApps" or ConsentReason contains "Risky application detected"), "blocked",
+    "")
+| where isnotempty(ConsentOutcome)
 | join kind=inner (RiskySignIns) on $left.ConsentUserId == $right.SignInUserId, DirectoryId
 | where ConsentTime between (SignInTime .. (SignInTime + PhishingWindow))
 | where max_of(ConsentIngested, SignInIngested) > ago(2h)
 | project EvidenceKey = hash_sha256(tostring(pack_array(DirectoryId, TargetType, TargetObjectId, ConsentUserId, Id, TimeGenerated))),
     TimeGenerated,
     SignInTime, ConsentTime,
+    ConsentOutcome,
     ConsentUserId,
     UserPrincipalName = ConsentInitiatedBy,
     AppDisplayName,
@@ -188,13 +196,16 @@ SigninLogs
     IPs
 
 // -----------------------------------------------------------------------------
-// RULE 4: Bulk OAuth Consent Grants to Single Application
+// RULE 4: Bulk OAuth Consent to Single Application
 // Severity: High
 // MITRE: T1566 (Phishing); stable deployment API accepts parent techniques.
 // Description: Detects when multiple users grant consent to the same OAuth
 //   application in a fixed UTC hour bin. Boundary-spanning bursts can be missed;
-//   this is a triage signal, not proof of a phishing campaign.
+//   this is a triage signal, not proof of a phishing campaign. Users whose
+//   consent Entra stopped as risky count too and are reported apart.
 // -----------------------------------------------------------------------------
+// A user whose consent Entra stopped as risky counts toward the threshold. Other failed consents are left out.
+// GrantedUsers and BlockedUsers count the two groups. ConsentOutcome is "granted", "blocked" or "granted and blocked".
 let ConsentUserThreshold = 3;
 let TimeWindow = 1h;
 AuditLogs
@@ -204,18 +215,25 @@ AuditLogs
 | extend ConsentUserId = tolower(tostring(InitiatedBy.user.id)),
     ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
 | where isnotempty(ConsentUserId)
-| where Result =~ "success"
 | extend AppDisplayName = tostring(TargetResources[0].displayName)
 | extend TargetObjectId = tolower(tostring(TargetResources[0].id)),
     TargetType = tolower(tostring(TargetResources[0].type)),
     DirectoryId = tolower(tostring(AADTenantId))
 | where isnotempty(TargetObjectId) and isnotempty(DirectoryId)
 | where TargetType in ("application", "serviceprincipal")
+| extend ConsentReason = strcat(ResultReason, " ", tostring(TargetResources[0].modifiedProperties))
+| extend ConsentOutcome = case(
+    Result =~ "success", "granted",
+    Result =~ "failure" and (ConsentReason contains "UserConsentBlockedForRiskyApps" or ConsentReason contains "Risky application detected"), "blocked",
+    "")
+| where isnotempty(ConsentOutcome)
 | summarize
     LastIngested = max(SourceIngested),
     AppDisplayNames = make_set(AppDisplayName, 10),
     ConsentEventCount = count(),
     DistinctConsentUsers = dcount(ConsentUserId),
+    GrantedUsers = dcountif(ConsentUserId, ConsentOutcome == "granted"),
+    BlockedUsers = dcountif(ConsentUserId, ConsentOutcome == "blocked"),
     ConsentUserIds = make_set(ConsentUserId, 20),
     ConsentUsers = make_set(ConsentUser, 20),
     FirstConsent = min(TimeGenerated),
@@ -227,8 +245,11 @@ AuditLogs
     TimeGenerated,
     DirectoryId, TargetType, TargetObjectId,
     AppDisplayNames,
+    ConsentOutcome = case(BlockedUsers == 0, "granted", GrantedUsers == 0, "blocked", "granted and blocked"),
     ConsentEventCount,
     DistinctConsentUsers,
+    GrantedUsers,
+    BlockedUsers,
     ConsentUserIds,
     ConsentUsers,
     ConsentWindow = LastConsent - FirstConsent

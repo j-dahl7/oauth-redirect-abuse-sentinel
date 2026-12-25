@@ -263,12 +263,13 @@ $rules = @(
     @{
         displayName = "LAB - OAuth Consent After Risky Sign-in"
         queryPeriod = "P3D"
-        description = "Detects OAuth consent grants where the user session shows phishing risk indicators."
+        description = "Detects OAuth consent where the user session shows phishing risk indicators. ConsentOutcome says whether the consent was granted or Entra stopped it as risky."
         severity    = "High"
         query       = @"
 // Keep full correlation history. Hourly runs overlap by an hour.
 // Microsoft Entra says TimeGenerated on a sign-in record might not match the time of the sign-in. Compare event times instead.
 // Both tables go back three days because an offline risk detection can take up to 48 hours.
+// ConsentOutcome is "granted", or "blocked" when Entra stopped the consent as risky. Other failed consents are left out.
 let PhishingWindow = 15m;
 let RiskySignIns = SigninLogs
     | where TimeGenerated > ago(3d)
@@ -283,7 +284,6 @@ AuditLogs
 | extend ConsentTime = coalesce(ActivityDateTime, TimeGenerated), ConsentIngested = ingestion_time(), ConsentUserId = tolower(tostring(InitiatedBy.user.id))
 | where isnotempty(ConsentUserId)
 | extend ConsentInitiatedBy = tostring(InitiatedBy.user.userPrincipalName)
-| where Result =~ "success"
 | extend AppDisplayName = tostring(TargetResources[0].displayName)
 | extend TargetObjectId = tolower(tostring(TargetResources[0].id)),
     TargetType = tolower(tostring(TargetResources[0].type)),
@@ -291,12 +291,19 @@ AuditLogs
 | where isnotempty(TargetObjectId) and isnotempty(DirectoryId)
 | where TargetType in ("application", "serviceprincipal")
 | extend ConsentPermissions = tostring(TargetResources[0].modifiedProperties)
+| extend ConsentReason = strcat(ResultReason, " ", tostring(TargetResources[0].modifiedProperties))
+| extend ConsentOutcome = case(
+    Result =~ "success", "granted",
+    Result =~ "failure" and (ConsentReason contains "UserConsentBlockedForRiskyApps" or ConsentReason contains "Risky application detected"), "blocked",
+    "")
+| where isnotempty(ConsentOutcome)
 | join kind=inner (RiskySignIns) on `$left.ConsentUserId == `$right.SignInUserId, DirectoryId
 | where ConsentTime between (SignInTime .. (SignInTime + PhishingWindow))
 | where max_of(ConsentIngested, SignInIngested) > ago(2h)
 | project EvidenceKey = hash_sha256(tostring(pack_array(DirectoryId, TargetType, TargetObjectId, ConsentUserId, Id, TimeGenerated))),
     TimeGenerated,
     SignInTime, ConsentTime,
+    ConsentOutcome,
     ConsentUserId,
     UserPrincipalName = ConsentInitiatedBy,
     AppDisplayName,
@@ -313,6 +320,7 @@ AuditLogs
             @{ entityType = 'Account'; fieldMappings = @(@{ identifier = 'AadUserId'; columnName = 'ConsentUserId' }) },
             @{ entityType = 'IP'; fieldMappings = @(@{ identifier = 'Address'; columnName = 'SourceIP' }) }
         )
+        customDetails  = @{ EvidenceKey = 'EvidenceKey'; ConsentOutcome = 'ConsentOutcome' }
     },
     @{
         displayName = "LAB - Suspicious OAuth Redirect URI Registered"
@@ -384,6 +392,7 @@ AuditLogs
             @{ entityType = 'Account'; fieldMappings = @(@{ identifier = 'AadUserId'; columnName = 'InitiatedByUserId' }) },
             @{ entityType = 'URL'; fieldMappings = @(@{ identifier = 'Url'; columnName = 'RedirectUri' }) }
         )
+        customDetails  = @{ EvidenceKey = 'EvidenceKey' }
     },
     @{
         displayName        = "LAB - OAuth Error Cluster by Application"
@@ -452,12 +461,15 @@ SigninLogs
         techniques     = @()
         subTechniques  = @()
         entityMappings = @()
+        customDetails  = @{ EvidenceKey = 'EvidenceKey' }
     },
     @{
         displayName = "LAB - Bulk OAuth Consent to Single App"
-        description = "Detects three distinct users consenting to one OAuth app in a fixed UTC hour bin; a triage signal requiring investigation."
+        description = "Detects three distinct users consenting to one OAuth app in a fixed UTC hour bin; a triage signal requiring investigation. Users whose consent Entra stopped as risky count too. GrantedUsers and BlockedUsers count the two groups."
         severity    = "High"
         query       = @"
+// A user whose consent Entra stopped as risky counts toward the threshold. Other failed consents are left out.
+// GrantedUsers and BlockedUsers count the two groups. ConsentOutcome is "granted", "blocked" or "granted and blocked".
 let ConsentUserThreshold = 3;
 let TimeWindow = 1h;
 AuditLogs
@@ -467,18 +479,25 @@ AuditLogs
 | extend ConsentUserId = tolower(tostring(InitiatedBy.user.id)),
     ConsentUser = tostring(InitiatedBy.user.userPrincipalName)
 | where isnotempty(ConsentUserId)
-| where Result =~ "success"
 | extend AppDisplayName = tostring(TargetResources[0].displayName)
 | extend TargetObjectId = tolower(tostring(TargetResources[0].id)),
     TargetType = tolower(tostring(TargetResources[0].type)),
     DirectoryId = tolower(tostring(AADTenantId))
 | where isnotempty(TargetObjectId) and isnotempty(DirectoryId)
 | where TargetType in ("application", "serviceprincipal")
+| extend ConsentReason = strcat(ResultReason, " ", tostring(TargetResources[0].modifiedProperties))
+| extend ConsentOutcome = case(
+    Result =~ "success", "granted",
+    Result =~ "failure" and (ConsentReason contains "UserConsentBlockedForRiskyApps" or ConsentReason contains "Risky application detected"), "blocked",
+    "")
+| where isnotempty(ConsentOutcome)
 | summarize
     LastIngested = max(SourceIngested),
     AppDisplayNames = make_set(AppDisplayName, 10),
     ConsentEventCount = count(),
     DistinctConsentUsers = dcount(ConsentUserId),
+    GrantedUsers = dcountif(ConsentUserId, ConsentOutcome == "granted"),
+    BlockedUsers = dcountif(ConsentUserId, ConsentOutcome == "blocked"),
     ConsentUserIds = make_set(ConsentUserId, 20),
     ConsentUsers = make_set(ConsentUser, 20),
     FirstConsent = min(TimeGenerated),
@@ -490,8 +509,11 @@ AuditLogs
     TimeGenerated,
     DirectoryId, TargetType, TargetObjectId,
     AppDisplayNames,
+    ConsentOutcome = case(BlockedUsers == 0, "granted", GrantedUsers == 0, "blocked", "granted and blocked"),
     ConsentEventCount,
     DistinctConsentUsers,
+    GrantedUsers,
+    BlockedUsers,
     ConsentUserIds,
     ConsentUsers,
     ConsentWindow = LastConsent - FirstConsent
@@ -500,6 +522,7 @@ AuditLogs
         techniques     = @("T1566")
         subTechniques  = @()
         entityMappings = @()
+        customDetails  = @{ EvidenceKey = 'EvidenceKey'; ConsentOutcome = 'ConsentOutcome' }
     }
 )
 
@@ -633,7 +656,7 @@ foreach ($state in $ruleStates) {
             techniques            = $rule.techniques
             eventGroupingSettings = @{ aggregationKind = "AlertPerResult" }
             entityMappings        = $rule.entityMappings
-            customDetails         = @{ EvidenceKey = 'EvidenceKey' }
+            customDetails         = $rule.customDetails
             enabled               = $RulesEnabled
             incidentConfiguration = @{
                 createIncident        = $true
@@ -687,7 +710,7 @@ $workbookContent = @'
   "items": [
     {
       "type": 1,
-      "content": { "json": "# OAuth Security Dashboard\nMonitors OAuth application activity, consent grants, and redirect abuse indicators.\n\n**Reference:** [Microsoft Security Blog - OAuth Redirect Abuse](https://www.microsoft.com/en-us/security/blog/2026/03/02/oauth-redirection-abuse-enables-phishing-malware-delivery/)" },
+      "content": { "json": "# OAuth Security Dashboard\nMonitors OAuth application activity, granted and blocked consent, and redirect abuse indicators.\n\n**Reference:** [Microsoft Security Blog - OAuth Redirect Abuse](https://www.microsoft.com/en-us/security/blog/2026/03/02/oauth-redirection-abuse-enables-phishing-malware-delivery/)" },
       "name": "header"
     },
     {
@@ -706,10 +729,10 @@ $workbookContent = @'
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AuditLogs\n| where OperationName == \"Consent to application\"\n| where Result =~ \"success\"\n| extend User = tostring(InitiatedBy.user.userPrincipalName)\n| extend App = tostring(TargetResources[0].displayName)\n| summarize Consents = count() by bin(TimeGenerated, 1d), App\n| render timechart",
+        "query": "AuditLogs\n| where OperationName == \"Consent to application\"\n| extend ConsentReason = strcat(ResultReason, \" \", tostring(TargetResources[0].modifiedProperties))\n| extend ConsentOutcome = case(Result =~ \"success\", \"granted\", Result =~ \"failure\" and (ConsentReason contains \"UserConsentBlockedForRiskyApps\" or ConsentReason contains \"Risky application detected\"), \"blocked\", \"\")\n| where isnotempty(ConsentOutcome)\n| extend User = tostring(InitiatedBy.user.userPrincipalName)\n| extend App = strcat(tostring(TargetResources[0].displayName), \" (\", ConsentOutcome, \")\")\n| summarize Consents = count() by bin(TimeGenerated, 1d), App\n| render timechart",
         "timeContextFromParameter": "TimeRange",
         "size": 1,
-        "title": "OAuth Consent Grants Over Time",
+        "title": "OAuth Consents Over Time (granted and blocked)",
         "queryType": 0,
         "visualization": "timechart"
       },
@@ -745,10 +768,10 @@ $workbookContent = @'
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AuditLogs\n| where OperationName == \"Consent to application\"\n| where Result =~ \"success\"\n| extend User = tostring(InitiatedBy.user.userPrincipalName)\n| extend App = tostring(TargetResources[0].displayName)\n| summarize ConsentCount = count() by App\n| sort by ConsentCount desc\n| take 10",
+        "query": "AuditLogs\n| where OperationName == \"Consent to application\"\n| extend ConsentReason = strcat(ResultReason, \" \", tostring(TargetResources[0].modifiedProperties))\n| extend ConsentOutcome = case(Result =~ \"success\", \"granted\", Result =~ \"failure\" and (ConsentReason contains \"UserConsentBlockedForRiskyApps\" or ConsentReason contains \"Risky application detected\"), \"blocked\", \"\")\n| where isnotempty(ConsentOutcome)\n| extend User = tostring(InitiatedBy.user.userPrincipalName)\n| extend App = strcat(tostring(TargetResources[0].displayName), \" (\", ConsentOutcome, \")\")\n| summarize ConsentCount = count() by App\n| sort by ConsentCount desc\n| take 10",
         "timeContextFromParameter": "TimeRange",
         "size": 1,
-        "title": "Top 10 Apps by Consent Count",
+        "title": "Top 10 Apps by Consent Count (granted and blocked)",
         "queryType": 0,
         "visualization": "barchart"
       },
