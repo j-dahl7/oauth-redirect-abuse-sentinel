@@ -199,6 +199,9 @@ class RuleEnablementTests(unittest.TestCase):
                 self.assertIn("EvidenceKey = hash_sha256(", properties["query"])
                 self.assertIn("> ago(2h)", properties["query"])
                 self.assertEqual(properties["queryFrequency"], "PT1H")
+                # Rule 1 reads three days of sign-ins and audit records.
+                period = "P3D" if properties["displayName"] == RULE_NAMES[0] else "P1D"
+                self.assertEqual(properties["queryPeriod"], period)
                 self.assertEqual(properties["eventGroupingSettings"], {"aggregationKind": "AlertPerResult"})
         self.assertEqual(result["tempFilesLeft"], 0, result)
         return requests

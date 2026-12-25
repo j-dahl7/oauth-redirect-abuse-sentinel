@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import textwrap
@@ -186,6 +187,15 @@ class OAuthScriptContractTests(unittest.TestCase):
                 self.assertEqual(len(distinct), case["expectedDistinctUsers"])
                 self.assertEqual(len(distinct) >= 3, case["expectedAlert"])
 
+    def consent_rules(self):
+        """Rule 1 and Rule 4, first from the standalone file, then from the deployer."""
+        standalone = (ROOT / "detection" / "analytics-rules.kql").read_text(encoding="utf-8")
+        deployed = (ROOT / "scripts" / "Deploy-Lab.ps1").read_text(encoding="utf-8")
+        standalone_rules = standalone.split("// RULE ")[1:]
+        deployed_rules = re.findall(r'query\s+=\s+@"\n([\s\S]*?)\n"@', deployed)
+        self.assertEqual((len(standalone_rules), len(deployed_rules)), (4, 4))
+        return [standalone_rules[0], standalone_rules[3], deployed_rules[0], deployed_rules[3]]
+
     def test_rule_1_and_hunt_5_compare_event_times(self):
         rules = (ROOT / "detection" / "analytics-rules.kql").read_text(encoding="utf-8")
         hunts = (ROOT / "detection" / "hunting-queries.kql").read_text(encoding="utf-8")
@@ -193,6 +203,34 @@ class OAuthScriptContractTests(unittest.TestCase):
         self.assertIn("| where ConsentTime between (SignInTime .. (SignInTime + PhishingWindow))", rules)
         self.assertEqual(rules.count('| where Result =~ "success"'), 3)
         self.assertEqual(hunts.count("Time = coalesce(CreatedDateTime, TimeGenerated)"), 2)
+
+    def test_rule_1_reads_three_days_of_sign_ins_and_audit_records(self):
+        for rule in self.consent_rules()[0::2]:
+            lookbacks = re.findall(
+                r"(SigninLogs|AuditLogs)\n\s*\| where TimeGenerated > ago\((\d+)d\)", rule
+            )
+            self.assertEqual(lookbacks, [("SigninLogs", "3"), ("AuditLogs", "3")])
+            self.assertIn("| where max_of(ConsentIngested, SignInIngested) > ago(2h)", rule)
+        script = (ROOT / "scripts" / "Deploy-Lab.ps1").read_text(encoding="utf-8")
+        self.assertEqual(script.count('queryPeriod = "P3D"'), 1)
+
+        # Hours before a run, with the lookbacks read from the rule above. A row is
+        # read while its TimeGenerated is inside the lookback. A pair alerts only
+        # while one of its two rows is newly ingested.
+        signin_days, audit_days = (int(days) for _, days in lookbacks)
+
+        def alerts(signin_generated, signin_ingested, consent_generated, consent_ingested, signin_days=signin_days):
+            read = signin_generated < signin_days * 24 and consent_generated < audit_days * 24
+            return read and min(signin_ingested, consent_ingested) < 2
+
+        # A risk found 30 hours later, on a sign-in record that keeps the sign-in time.
+        self.assertTrue(alerts(30, 0.5, 30, 29.9))
+        self.assertFalse(alerts(30, 0.5, 30, 29.9, signin_days=1))
+        # A sign-in recorded on time and an audit record that arrives 30 hours late.
+        self.assertTrue(alerts(30, 29.9, 30, 0.5))
+        self.assertFalse(alerts(30, 29.9, 30, 0.5, signin_days=1))
+        # Three hours later neither row is new, so the same pair does not alert again.
+        self.assertFalse(alerts(33, 3.5, 33, 32.9))
 
     def test_standalone_queries_match_the_deployed_queries(self):
         standalone = (ROOT / "detection" / "analytics-rules.kql").read_text(

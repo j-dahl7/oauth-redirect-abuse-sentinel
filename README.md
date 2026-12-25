@@ -310,11 +310,20 @@ count but do not satisfy the distinct-user threshold.
 ### Scheduling and alert identity
 
 Once enabled, rules run hourly. Rules 2, 3 and 4 read one day of events. Rule 1
-reads one day of sign-ins and three days of audit records, because a risk
-detection can arrive up to 48 hours after the sign-in. It compares
-`CreatedDateTime` with `ActivityDateTime`; `TimeGenerated` on a sign-in is when
-the record reached the workspace. Rules 1, 2 and 4 count only operations with the
-result `success`. Rule 1 captures source
+reads three days of sign-ins and three days of audit records. Microsoft says an
+offline risk detection can take
+[up to 48 hours](https://learn.microsoft.com/en-us/entra/id-protection/concept-risk-detection-types#real-time-and-offline-detections)
+to show, and Azure Monitor keeps a `TimeGenerated` value that is
+[up to two days older](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/log-standard-columns#timegenerated-column)
+than the time it received the record. Three days cover a record that arrives now
+and its counterpart from up to 48 hours earlier. Each run reads about three times
+as many sign-in rows as with one day.
+
+Rule 1 compares `CreatedDateTime` with `ActivityDateTime`. Microsoft's
+[page on interactive sign-ins](https://learn.microsoft.com/en-us/entra/identity/monitoring-health/concept-interactive-sign-ins#timegenerated-field)
+says that `TimeGenerated` on a sign-in record might not match the time of the
+sign-in and that `CreatedDateTime` shows it. Rules 1, 2 and 4 count only
+operations with the result `success`. Rule 1 captures source
 `ingestion_time()` on both join inputs and emits only matches with either input
 ingested during the last two hours. This retains an old counterpart when the other
 side arrives late. Rule 2 filters fresh source events before expansion; rules
