@@ -837,7 +837,7 @@ if ($RulesEnabled) {
 }
 Write-Host "  Workbook:        OAuth Security Dashboard"
 if ($ApplyHardening -and -not $SkipHardening -and -not $WhatIfPreference) {
-    Write-Host "  Hardening:       User consent restricted, CA policy (report-only)"
+    Write-Host "  Hardening:       CA policy (report-only). User consent changes only if the tenant used the old open default, microsoft-user-default-legacy. See step 3."
 }
 if (-not $SkipAudit -and -not $WhatIfPreference) {
     Write-Host "  Audit Report:    $LabRoot/oauth-audit-report.csv"

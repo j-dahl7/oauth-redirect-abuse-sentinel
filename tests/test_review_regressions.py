@@ -47,6 +47,55 @@ foreach ($tenant in @('','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa','bbbbbbbb-bbbb-b
 }
 """)
 
+    def test_summary_claims_no_consent_restriction_when_the_managed_policy_stays(self):
+        # A tenant on Microsoft's two managed consent policies. The run must leave
+        # them alone, and the summary must not say that user consent was restricted.
+        self.run_ps(r"""
+$ErrorActionPreference='Stop'
+$global:workspaceId='/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/lab-rg/providers/Microsoft.OperationalInsights/workspaces/lab-law'
+$global:policy=$null; $global:patchCount=0; $global:postCount=0
+function global:az {
+    $global:LASTEXITCODE=0
+    $request=$args -join ' '
+    if ($request -match '^account show') { return '{"tenantId":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","id":"00000000-0000-0000-0000-000000000000"}' }
+    if ($request -match '^monitor log-analytics workspace show') { return (@{id=$global:workspaceId;customerId='11111111-1111-1111-1111-111111111111';location='eastus'} | ConvertTo-Json -Compress) }
+    if ($request -match 'onboardingStates') { return '{"value":[{"name":"default"}]}' }
+    if ($request -match '^cloud show') { return 'https://management.azure.com/' }
+    if ($request -match '--method GET' -and $request -match 'alertRules') { return '{"value":[]}' }
+    if ($request -match '^resource list') { return '[]' }
+    if ($request -match '--method PUT') {
+        $url=[string]$args[([array]::IndexOf($args,'--url')+1)]
+        $body=Get-Content -LiteralPath ([string]$args[([array]::IndexOf($args,'--body')+1)]).Substring(1) -Raw | ConvertFrom-Json
+        if ($url -match '/(alertRules|workbooks)/([^/?]+)\?') {
+            return (@{name=$Matches[2];properties=@{displayName=$body.properties.displayName;enabled=$body.properties.enabled}} | ConvertTo-Json -Compress)
+        }
+    }
+    if ($request -match '--method GET' -and $request -match 'authorizationPolicy') {
+        return '{"id":"authorizationPolicy","defaultUserRolePermissions":{"permissionGrantPoliciesAssigned":["ManagePermissionGrantsForSelf.microsoft-user-default-recommended","ManagePermissionGrantsForSelf.microsoft-user-default-allow-consent-apps"]}}'
+    }
+    if ($request -match '--method GET' -and $request -match 'policies/cccccccc') { return ($global:policy | ConvertTo-Json -Depth 30) }
+    if ($request -match '--method GET') { return (@{value=@(if($global:policy){$global:policy})} | ConvertTo-Json -Depth 30) }
+    if ($request -match '--method POST') {
+        $global:postCount++
+        $path=$args[([array]::IndexOf($args,'--body')+1)].Substring(1)
+        $global:policy=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $global:policy | Add-Member id 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+        return ($global:policy | ConvertTo-Json -Depth 30)
+    }
+    if ($request -match '--method PATCH') { $global:patchCount++; throw 'A Microsoft-managed consent policy was changed' }
+    throw 'Unexpected fixture call'
+}
+$output=& (Join-Path $env:LAB_ROOT 'scripts/Deploy-Lab.ps1') -Confirm:$false -ResourceGroup lab-rg -WorkspaceName lab-law -SkipAudit `
+    -ApplyHardening -ConfirmTenantId 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' -ExcludedUserIds @('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb') `
+    -HardeningManifestPath (Join-Path $env:REVIEW_TEMP 'manifest.json') 6>&1 3>$null | Out-String
+if ($global:patchCount -or $global:postCount -ne 1) { throw 'Hardening did not leave the managed consent policy alone' }
+if ($output -notmatch 'Deployment complete!' -or $output -notmatch 'Microsoft-managed policies stay unchanged') { throw "Hardening did not finish: $output" }
+if ($output -match 'User consent restricted') { throw 'Summary reports a consent restriction that was not made' }
+if ($output -notmatch 'Hardening:\s+CA policy \(report-only\)\. User consent changes only if the tenant used the old open default, microsoft-user-default-legacy\. See step 3\.') {
+    throw "Summary does not say what happened to user consent: $output"
+}
+""")
+
     def test_authorization_policy_shape(self):
         self.run_ps(LOAD+r"""
 function Invoke-AzChecked { return $script:body }
