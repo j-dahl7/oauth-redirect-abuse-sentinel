@@ -173,19 +173,53 @@ class OAuthScriptContractTests(unittest.TestCase):
                 "where DistinctConsentUsers >= ConsentUserThreshold", source
             )
             self.assertNotIn("where ConsentCount >= ConsentThreshold", source)
+            self.assertIn('GrantedUsers = dcountif(ConsentUserId, ConsentOutcome == "granted")', source)
+            self.assertIn('BlockedUsers = dcountif(ConsentUserId, ConsentOutcome == "blocked")', source)
+            self.assertIn(
+                'ConsentOutcome = case(BlockedUsers == 0, "granted", GrantedUsers == 0, "blocked", "granted and blocked")',
+                source,
+            )
 
+        markers = self.consent_markers(self.consent_rules()[1])
         cases = json.loads(
             (ROOT / "tests" / "fixtures" / "bulk-consent-events.json").read_text(
                 encoding="utf-8"
             )
         )
         for case in cases:
-            retained = [event for event in case["events"] if event.get("userId") and event.get("targetId")]
-            distinct = {event["userId"].lower() for event in retained}
+            retained = [
+                (event["userId"].lower(), outcome)
+                for event in case["events"]
+                for outcome in [self.consent_outcome(event, markers)]
+                if event.get("userId") and event.get("targetId") and outcome
+            ]
+            granted = {user for user, outcome in retained if outcome == "granted"}
+            blocked = {user for user, outcome in retained if outcome == "blocked"}
+            distinct = granted | blocked
+            summary = "granted and blocked"
+            if not blocked:
+                summary = "granted" if granted else ""
+            elif not granted:
+                summary = "blocked"
             with self.subTest(case=case["name"]):
                 self.assertEqual(len(retained), case["expectedEventCount"])
                 self.assertEqual(len(distinct), case["expectedDistinctUsers"])
+                self.assertEqual(len(granted), case["expectedGrantedUsers"])
+                self.assertEqual(len(blocked), case["expectedBlockedUsers"])
+                self.assertEqual(summary, case["expectedOutcome"])
                 self.assertEqual(len(distinct) >= 3, case["expectedAlert"])
+
+    # Rules 1 and 4 keep a granted consent and a consent that Entra stopped as
+    # risky, and say which. The workbook's consent panels use the same lines.
+    CONSENT_OUTCOME = (
+        '| extend ConsentReason = strcat(ResultReason, " ", tostring(TargetResources[0].modifiedProperties))\n'
+        "| extend ConsentOutcome = case(\n"
+        '    Result =~ "success", "granted",\n'
+        '    Result =~ "failure" and (ConsentReason contains "UserConsentBlockedForRiskyApps"'
+        ' or ConsentReason contains "Risky application detected"), "blocked",\n'
+        '    "")\n'
+        "| where isnotempty(ConsentOutcome)\n"
+    )
 
     def consent_rules(self):
         """Rule 1 and Rule 4, first from the standalone file, then from the deployer."""
@@ -196,12 +230,59 @@ class OAuthScriptContractTests(unittest.TestCase):
         self.assertEqual((len(standalone_rules), len(deployed_rules)), (4, 4))
         return [standalone_rules[0], standalone_rules[3], deployed_rules[0], deployed_rules[3]]
 
+    def consent_markers(self, rule):
+        return re.findall(r'ConsentReason contains "([^"]+)"', rule)
+
+    def consent_outcome(self, event, markers):
+        """Python model of the ConsentOutcome lines; contains ignores case."""
+        result = (event.get("result") or "").lower()
+        reason = " ".join(
+            [event.get("resultReason") or "", json.dumps(event.get("modifiedProperties") or [])]
+        ).lower()
+        if result == "success":
+            return "granted"
+        if result == "failure" and any(marker.lower() in reason for marker in markers):
+            return "blocked"
+        return ""
+
+    def test_consent_rules_mark_blocked_attempts_and_leave_other_failures_out(self):
+        rules = self.consent_rules()
+        for rule in rules:
+            self.assertIn(self.CONSENT_OUTCOME, rule)
+            self.assertNotIn('| where Result =~ "success"', rule)
+        for rule in rules[0::2]:
+            self.assertIn("    SignInTime, ConsentTime,\n    ConsentOutcome,\n", rule)
+
+        markers = self.consent_markers(rules[0])
+        self.assertEqual(markers, ["UserConsentBlockedForRiskyApps", "Risky application detected"])
+        stopped = "Microsoft.Online.Security.UserConsentBlockedForRiskyAppsException"
+        samples = [
+            ({"result": "success"}, "granted"),
+            # The places and spellings in Microsoft's guides and Sentinel template.
+            ({"result": "failure", "resultReason": stopped}, "blocked"),
+            ({"result": "failure", "resultReason": "Microsoft.online.Security.userConsentBlockedForRiskyAppsExceptions"}, "blocked"),
+            ({"result": "failure", "resultReason": "Risky application detected"}, "blocked"),
+            ({"result": "failure", "modifiedProperties": [
+                {"displayName": "MethodExecutionResult.", "newValue": f'"{stopped}"'}]}, "blocked"),
+            ({"result": "failure", "modifiedProperties": [
+                {"displayName": "ConsentAction.Reason", "newValue": '"Risky application detected"'}]}, "blocked"),
+            # Synthetic unrelated failures, one of them for a permission whose name contains Risky.
+            ({"result": "failure", "resultReason": "Example.Synthetic.UnrelatedFailure"}, ""),
+            ({"result": "failure", "modifiedProperties": [
+                {"displayName": "ConsentAction.Permissions", "newValue": '"Scope: IdentityRiskyUser.Read.All"'}]}, ""),
+            ({"result": "timeout", "resultReason": stopped}, ""),
+        ]
+        for event, expected in samples:
+            with self.subTest(event=event):
+                self.assertEqual(self.consent_outcome(event, markers), expected)
+
     def test_rule_1_and_hunt_5_compare_event_times(self):
         rules = (ROOT / "detection" / "analytics-rules.kql").read_text(encoding="utf-8")
         hunts = (ROOT / "detection" / "hunting-queries.kql").read_text(encoding="utf-8")
         self.assertIn("SignInTime = coalesce(CreatedDateTime, TimeGenerated)", rules)
         self.assertIn("| where ConsentTime between (SignInTime .. (SignInTime + PhishingWindow))", rules)
-        self.assertEqual(rules.count('| where Result =~ "success"'), 3)
+        # Rule 2 only. Rules 1 and 4 carry the outcome instead.
+        self.assertEqual(rules.count('| where Result =~ "success"'), 1)
         self.assertEqual(hunts.count("Time = coalesce(CreatedDateTime, TimeGenerated)"), 2)
 
     def test_rule_1_reads_three_days_of_sign_ins_and_audit_records(self):
@@ -266,15 +347,28 @@ class OAuthScriptContractTests(unittest.TestCase):
             4,
         )
 
-    def test_workbook_counts_only_successful_changes(self):
+    def test_workbook_marks_blocked_consent_and_counts_only_successful_changes(self):
         script = (ROOT / "scripts" / "Deploy-Lab.ps1").read_text(encoding="utf-8")
-        audit = [
-            line for line in script.splitlines()
-            if line.lstrip().startswith('"query": "AuditLogs')
-        ]
-        self.assertEqual(len(audit), 3)
-        for query in audit:
-            self.assertIn(r'\n| where Result =~ \"success\"\n', query)
+        workbook = json.loads(script.split("$workbookContent = @'\n", 1)[1].split("\n'@", 1)[0])
+        panels = {item["name"]: item["content"] for item in workbook["items"] if item["type"] == 3}
+        audit = {name: panel for name, panel in panels.items() if panel["query"].startswith("AuditLogs")}
+        self.assertEqual(sorted(audit), ["consent-timeline", "redirect-changes", "top-consent-apps"])
+        self.assertIn('\n| where Result =~ "success"\n', audit["redirect-changes"]["query"])
+
+        def squeeze(text):
+            return re.sub(r"\s+", "", text)
+
+        for name in ("consent-timeline", "top-consent-apps"):
+            query = audit[name]["query"]
+            with self.subTest(panel=name):
+                # The same outcome lines as Rules 1 and 4, written on fewer lines.
+                self.assertIn(squeeze(self.CONSENT_OUTCOME), squeeze(query))
+                self.assertNotIn('| where Result =~ "success"', query)
+                self.assertIn(
+                    '| extend App = strcat(tostring(TargetResources[0].displayName), " (", ConsentOutcome, ")")\n',
+                    query,
+                )
+                self.assertIn("(granted and blocked)", audit[name]["title"])
 
     def test_documented_permissions_match_graph_endpoints(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

@@ -7,7 +7,7 @@ Add-Type -Path $KustoAssembly
 # https://learn.microsoft.com/azure/azure-monitor/reference/tables/signinlogs
 $signins = '(TimeGenerated:datetime,CreatedDateTime:datetime,AADTenantId:string,UserId:string,UserPrincipalName:string,IPAddress:string,AppDisplayName:string,AppId:string,ResourceDisplayName:string,ResultType:string,RiskLevelDuringSignIn:string,RiskEventTypes_V2:string,CorrelationId:string,Location:string,LocationDetails:dynamic,TokenIssuerType:string)'
 # https://learn.microsoft.com/azure/azure-monitor/reference/tables/auditlogs
-$audits = '(TimeGenerated:datetime,ActivityDateTime:datetime,AADTenantId:string,OperationName:string,Result:string,InitiatedBy:dynamic,TargetResources:dynamic,Id:string,CorrelationId:string)'
+$audits = '(TimeGenerated:datetime,ActivityDateTime:datetime,AADTenantId:string,OperationName:string,Result:string,ResultReason:string,InitiatedBy:dynamic,TargetResources:dynamic,Id:string,CorrelationId:string)'
 $tables = @(
     [Kusto.Language.Symbols.TableSymbol]::new('SigninLogs', $signins, 'Documented sign-in column types'),
     [Kusto.Language.Symbols.TableSymbol]::new('AuditLogs', $audits, 'Documented audit column types')
@@ -34,11 +34,12 @@ $queries = [regex]::Matches($source, '(?s)query\s+= @"\r?\n(.*?)\r?\n"@')
 if ($queries.Count -ne 4) { throw 'Expected all four deployed queries.' }
 # The consent target is a directory object, which need not be an application client ID.
 $consentTarget = @('DirectoryId','TargetType','TargetObjectId')
+# Rules 1 and 4 also attach ConsentOutcome to the alert as a custom detail.
 $required = @{
-    0 = @('ConsentUserId','SourceIP') + $consentTarget
+    0 = @('ConsentUserId','SourceIP','ConsentOutcome') + $consentTarget
     1 = @('InitiatedByUserId','RedirectUri')
     2 = @('AppIdUsed')
-    3 = $consentTarget
+    3 = @('ConsentOutcome') + $consentTarget
 }
 for ($index=0; $index -lt $queries.Count; $index++) {
     Assert-Query -Query $queries[$index].Groups[1].Value.Replace('`$', '$') -Name "Rule $($index+1)" -RequiredStringColumns ($required[$index] + @('EvidenceKey'))
